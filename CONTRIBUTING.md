@@ -19,6 +19,7 @@ Please take a moment to review this guide before submitting issues or pull reque
 9. [Recommended Pre-PR Command (`pnpm check`)](#recommended-pre-pr-command-pnpm-check)
 10. [Commit Message Guidelines](#commit-message-guidelines)
 11. [Pull Request & Review Process](#pull-request--review-process)
+12. [Contract README Template](#contract-readme-template)
 
 ---
 
@@ -395,3 +396,43 @@ feat(core) add filter            # missing colon
    - Ensure all automated GitHub Actions checks pass.
    - Address any review comments or requested changes promptly.
    - Once approved and checks are green, maintainers will squash and merge your contribution.
+
+---
+
+## Contract README Template
+
+Every contract crate under `contracts/*` must include a `README.md` documenting its public interface and authorization model. See the existing `contracts/*/README.md` files for real examples.
+
+New contract crates must follow this structure:
+
+```markdown
+# <Contract Name>
+
+## Purpose
+Brief description of what the contract does and its role in the protocol.
+
+## Entrypoints
+
+| Function | Auth / Role | Description |
+| --- | --- | --- |
+| `initialize(...)` | Admin | One-time setup of contract state. |
+| `...` | ... | ... |
+
+## Storage Keys
+List the storage keys (and their `DataKey` variants / TTL strategy) used by the contract.
+
+## Events
+Describe the events emitted by the contract, including topics and payload fields.
+
+## Errors
+List the contract error codes (e.g. `ContractError` variants) and when they are returned.
+
+## Security Notes
+Document trust assumptions, privileged roles, upgrade/admin controls, and any known limitations.
+```
+
+Guidelines:
+- Keep the entrypoints table exhaustive — every public contract function must appear with its required auth/role.
+- Document all persistent, instance, and temporary storage keys.
+- Note any admin-only or upgrade paths explicitly under **Security Notes**.
+- Update the README whenever entrypoints, storage layout, events, or errors change.

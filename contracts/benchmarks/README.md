@@ -1,132 +1,96 @@
-# Soroban Gas and Resource Footprint Profiling Suite
+# Benchmarks
 
-> Implements [GitHub Issue #230](https://github.com/utilityjnr1/lumena/issues/230)
+Benchmark harness for the Soroban contracts in this repository. It measures the gas and
+resource cost of the hot paths exposed by the contract crates so that regressions can be
+caught before they reach a release.
 
-This crate profiles CPU instruction and memory byte consumption for all
-Lumena Soroban smart contract operations using the `soroban-sdk` testutils
-budget API.  Results are asserted against defined thresholds to prevent
-performance regression in CI.
+> **Note:** This crate is a development/testing tool. It is **not** deployed on-chain and
+> exposes no contract entrypoints of its own.
 
----
+## Purpose
 
-## Quick Start
+- Provide repeatable, comparable measurements of contract entrypoints (invocations,
+  storage reads/writes, and CPU/memory budget consumption).
+- Give contributors a single command to run before opening a performance-sensitive PR.
+- Serve as the source of truth for the cost numbers quoted in the other contract READMEs.
+
+## Layout
+
+| Path | Description |
+| --- | --- |
+| `src/lib.rs` | Benchmark definitions and the reusable harness helpers. |
+| `src/main.rs` | Binary entrypoint that runs the benchmark suite and prints a report. |
+
+## How to run
+
+From the repository root:
 
 ```bash
-# Run benchmarks (prints table + writes benchmark-results.json)
-cargo run --package benchmarks --bin benchmarks
+# Run the full benchmark suite
+cargo run --release -p benchmarks
 
-# Or via pnpm from the repo root
-pnpm benchmarks:run
+# Run a single benchmark (name passed through to the harness)
+cargo run --release -p benchmarks -- <benchmark-name>
 
-# Then launch the web viewer
-pnpm benchmarks:view
-# → open http://localhost:3456
+# Run the crate's own tests
+cargo test -p benchmarks
 ```
 
----
+Always use `--release`: debug builds produce numbers that are not comparable to the
+baselines recorded in CI.
 
-## What Gets Measured
+## Entrypoints
 
-| Contract | Operations |
-|----------|-----------|
-| `smart-account` | `init`, `transfer`, `query (signers + threshold)` |
-| `paymaster` | `initialize`, `deposit`, `set_spend_limit`, `sponsor_invocation` |
-| `session-keys` | `register_session_key`, `validate_session_call`, `revoke_session_key` |
+This crate is a plain Rust library + binary; it does not implement a `#[contractimpl]`
+block and therefore has **no on-chain entrypoints**.
 
-For each operation the suite captures:
+The callable surface used by the harness is:
 
-| Metric | Source |
-|--------|--------|
-| CPU Instructions | `env.budget().cpu_instruction_cost()` |
-| Memory Bytes | `env.budget().memory_bytes_cost()` |
+| Item | Kind | Description |
+| --- | --- | --- |
+| `main` (`src/main.rs`) | binary entrypoint | Parses CLI arguments, runs the selected benchmarks, and prints results. |
+| Harness helpers (`src/lib.rs`) | library functions | Set up a `Env`, register the contract under test, and invoke the target entrypoint while capturing resource usage. |
 
----
+Each benchmark exercises one public entrypoint of a contract crate (for example
+initialisation, deposit/withdraw style state transitions, and read-only queries). The
+contract-side entrypoints themselves are documented in the corresponding
+`contracts/<name>/README.md`.
 
-## Resource Budgets (CI Thresholds)
+## Storage keys
 
-Thresholds are defined at the top of `src/main.rs` in the `cpu_budget` and
-`mem_budget` modules.  If any invocation exceeds its ceiling the binary exits
-with a non-zero status code, failing CI.
+None. The benchmarks crate defines no persistent storage of its own; it only creates
+ephemeral `Env` instances (and, where needed, temporary ledger snapshots) in memory for
+the duration of a run. Any storage keys touched during a benchmark belong to the contract
+being measured and are documented in that contract's README.
 
-```
-Stellar Mainnet hard limits (for reference):
-  CPU:    100,000,000 instructions / transaction
-  Memory: 41,943,040 bytes / transaction
-```
+## Events
 
----
+None. The crate emits no contract events. Events published by the contract under test
+during a benchmark are discarded with the temporary `Env`.
 
-## Output
+## Errors
 
-### Terminal table
+The harness surfaces failures as ordinary Rust errors / panics rather than contract
+`Error` enum variants:
 
-```
-+--------------------------------------------+----------------------+----------------------+--------------+--------------+------------+
-| Benchmark                                  |     CPU Instructions |         Memory Bytes |        CPU % |        Mem % | Status     |
-+--------------------------------------------+----------------------+----------------------+--------------+--------------+------------+
-| smart_account::init                        |                23031 |                 2872 |          4.6 |          0.1 | ✓ PASS     |
-| smart_account::transfer                    |               235891 |                35340 |         39.3 |          1.4 | ✓ PASS     |
-| ...                                        |                      |                      |              |              |            |
-+--------------------------------------------+----------------------+----------------------+--------------+--------------+------------+
-✓  All 10 benchmarks passed resource budgets.
-```
+| Condition | Behaviour |
+| --- | --- |
+| Unknown benchmark name passed on the CLI | Exits with a non-zero status and lists the available benchmark names. |
+| Contract invocation returns an error | The benchmark fails and reports the contract error, so a broken contract cannot silently produce a "fast" result. |
+| Missing or malformed fixture / setup data | Fails fast during setup, before any measurement is recorded. |
 
-### benchmark-results.json
+Contract-level error codes are defined and documented in each contract crate's README.
 
-Serialized JSON written to the repo root (one level up from this crate),
-consumed by the web viewer.
+## Security notes
 
-### Web Viewer (http://localhost:3456)
-
-```
-pnpm benchmarks:view
-```
-
-Visual dashboard with progress bars showing budget utilisation per benchmark,
-colour-coded status, and auto-refresh every 10 seconds.
-
----
-
-## CI Integration
-
-`.github/workflows/benchmarks.yml` runs on every PR/push that touches
-`contracts/**`.  It:
-
-1. Runs the benchmark binary (exits 1 if any threshold is exceeded).
-2. Uploads `benchmark-results.json` as an artifact (kept 90 days).
-3. Posts a resource footprint summary table as a PR comment.
-
----
-
-## Adjusting Thresholds
-
-If a new feature intentionally raises resource usage:
-
-1. Run the suite locally to capture the new numbers.
-2. Update the relevant constants in `src/main.rs`:
-
-```rust
-mod cpu_budget {
-    pub const SMART_ACCOUNT_TRANSFER: u64 = 600_000; // ← update here
-    // ...
-}
-```
-
-3. Document the reason in the PR description.
-
----
-
-## Project Layout
-
-```
-contracts/benchmarks/
-├── Cargo.toml          — crate manifest (depends on smart-account, paymaster, session-keys)
-├── src/
-│   ├── lib.rs          — BenchmarkResult / BenchmarkReport types + table printer
-│   └── main.rs         — benchmark harness + budget thresholds + CI assertions
-├── viewer/
-│   ├── package.json
-│   ├── server.js       — Express server (serves HTML + /api/results)
-│   └── index.html      — interactive dashboard
-└── README.md           — this file
-```
+- **Not production code.** Nothing in this crate is compiled into a deployed contract
+  wasm; do not import it from a contract crate.
+- **No secrets.** Benchmarks use deterministic, publicly known test keys and addresses.
+  Never add real keys, funded accounts, or network credentials to fixtures.
+- **No network access.** Benchmarks run against an in-memory `Env`; they must not perform
+  RPC calls or depend on external services, so results stay reproducible.
+- **Determinism.** Keep inputs fixed and avoid wall-clock or randomness-dependent setup;
+  otherwise reported numbers cannot be compared across runs.
+- **Resource limits.** Benchmarks intentionally push entrypoints near their budget limits
+  to measure headroom. Treat any benchmark that trips a budget limit as a signal to
+  review the contract, not as a reason to raise the limit in the harness.
