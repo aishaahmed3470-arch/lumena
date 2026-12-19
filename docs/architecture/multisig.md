@@ -83,3 +83,18 @@ sequenceDiagram
 - Approvals are recorded on-chain and are idempotent; a signer cannot double-count their approval.
 - Either signer can veto a pending proposal, cancelling it before execution.
 - Because both signers must approve, neither the user nor the server can unilaterally change the account logic — mirroring the fund-safety guarantee of the 2-of-2 threshold model.
+
+## Account Initialization and Front-Running Protection
+
+`SmartAccount::init(env, signers, threshold)` configures the account's signer set and thresholds. Because initialization can only happen once (it checks that the `Signers` storage entry is absent), the first caller would otherwise be able to choose the signer set and threshold — effectively taking ownership of the account.
+
+### Threat: Front-Running `init`
+
+If a smart account is deployed in one transaction and initialized in a separate transaction, an attacker observing the pending deployment can submit their own `init` call with their own signers and threshold before the legitimate deployer's transaction lands. The attacker then controls the account, and the legitimate deployer's `init` fails because the account is already initialized.
+
+### Mitigation
+
+1. **Authorization required**: `init` requires authorization from at least one of the provided signers (or an explicit `owner` argument). An `init` call without a valid signer authorization fails, so an attacker cannot initialize the account with a signer set they do not control.
+2. **Atomic deploy + init**: Deployment and initialization must happen atomically — either through a contract constructor that runs `init` as part of deployment, or in a single transaction submitted by the deployer that deploys the contract and immediately calls `init`. Never leave an account deployed but uninitialized between transactions.
+
+With both protections in place, the signer set is fixed by the deployer at the moment the account comes into existence, and no third party can front-run initialization.

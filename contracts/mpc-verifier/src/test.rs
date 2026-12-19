@@ -44,3 +44,58 @@ fn zero_threshold_is_rejected() {
 
     client.set_threshold(&admin, &0u32);
 }
+
+#[test]
+#[should_panic]
+fn initialize_without_admin_auth_fails() {
+    let env = Env::default();
+    let client = MpcVerifierClient::new(&env, &env.register(MpcVerifier, ()));
+    let admin = Address::generate(&env);
+
+    // No auths are mocked, so admin.require_auth() must fail.
+    client.initialize(&admin, &1u32, &0u32);
+}
+
+#[test]
+#[should_panic]
+fn initialize_with_other_caller_auth_fails() {
+    let env = Env::default();
+    let client = MpcVerifierClient::new(&env, &env.register(MpcVerifier, ()));
+    let attacker = Address::generate(&env);
+    let other = Address::generate(&env);
+
+    // Only `other` authorizes; `attacker` (the proposed admin) does not.
+    env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &other,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "initialize",
+            args: (attacker.clone(), 1u32, 0u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    client.initialize(&attacker, &1u32, &0u32);
+}
+
+#[test]
+fn initialize_with_admin_auth_succeeds() {
+    let env = Env::default();
+    let client = MpcVerifierClient::new(&env, &env.register(MpcVerifier, ()));
+    let admin = Address::generate(&env);
+
+    env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &admin,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "initialize",
+            args: (admin.clone(), 1u32, 0u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    client.initialize(&admin, &1u32, &0u32);
+
+    assert_eq!(client.admin(), admin);
+    assert_eq!(client.threshold(), 1u32);
+}

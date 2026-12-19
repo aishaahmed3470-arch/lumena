@@ -402,26 +402,46 @@ impl Paymaster {
         Ok(max_fee)
     }
 
-    pub fn withdraw(env: Env, token: Address, amount: i128) -> i128 {
-        let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
-        owner.require_auth();
+    /// Withdraws `amount` of `token` from `sponsor`'s recorded deposit balance.
+    ///
+    /// Only the sponsor themselves may withdraw, and only up to the balance
+    /// tracked in `DataKey::Deposit(sponsor, token)`. The owner has no path to
+    /// withdraw sponsor deposits.
+    pub fn withdraw(
+        env: Env,
+        sponsor: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<i128, PaymasterError> {
+        sponsor.require_auth();
 
         if amount <= 0 {
-            panic!("invalid amount");
+            return Err(PaymasterError::InvalidAmount);
         }
 
+        let key = DataKey::Deposit(sponsor.clone(), token.clone());
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if amount > balance {
+            return Err(PaymasterError::InsufficientDeposit);
+        }
+
+        let updated = balance
+            .checked_sub(amount)
+            .ok_or(PaymasterError::Underflow)?;
+        env.storage().persistent().set(&key, &updated);
+
         let token_client = token::Client::new(&env, &token);
-        token_client.transfer(&env.current_contract_address(), &owner, &amount);
+        token_client.transfer(&env.current_contract_address(), &sponsor, &amount);
 
         event_schema::publish(
             &env,
             Symbol::new(&env, "paymaster"),
             Symbol::new(&env, "withdraw"),
-            &owner,
-            (token, amount),
+            &sponsor,
+            (token, amount, updated),
         );
 
-        amount
+        Ok(updated)
     }
 }
 
@@ -563,12 +583,13 @@ mod tests {
 
     #[test]
     fn withdraw_emits_event() {
-        let (env, client, owner, token) = setup();
+        let (env, client, _owner, token) = setup();
         let sponsor = Address::generate(&env);
         let token_client = token::StellarAssetClient::new(&env, &token);
         token_client.mint(&sponsor, &1000);
         client.deposit(&sponsor, &token, &1000);
-        client.withdraw(&token, &500);
+        let remaining = client.withdraw(&sponsor, &token, &500);
+        assert_eq!(remaining, 500);
 
         let events = env.events().all();
         let last = events.last().unwrap();
@@ -580,9 +601,90 @@ mod tests {
                 Symbol::new(&env, "withdraw").into_val(&env),
             ]
         );
-        let payload: Val = (token, 500i128).into_val(&env);
+        let payload: Val = (token, 500i128, 500i128).into_val(&env);
         assert_eq!(last.2, payload);
-        let _ = owner;
+    }
+
+    #[test]
+    fn sponsor_can_withdraw_up_to_balance() {
+        let (env, client, _owner, token) = setup();
+        let sponsor = Address::generate(&env);
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        token_client.mint(&sponsor, &1000);
+        client.deposit(&sponsor, &token, &1000);
+
+        let remaining = client.withdraw(&sponsor, &token, &400);
+        assert_eq!(remaining, 600);
+        assert_eq!(client.deposit_balance(&sponsor, &token), 600);
+        assert_eq!(token::Client::new(&env, &token).balance(&sponsor), 400);
+
+        // Withdrawing more than the recorded balance is rejected.
+        let res = client.try_withdraw(&sponsor, &token, &601);
+        assert_eq!(res, Err(Ok(PaymasterError::InsufficientDeposit)));
+        assert_eq!(client.deposit_balance(&sponsor, &token), 600);
+
+        // Withdrawing the remainder succeeds.
+        let remaining = client.withdraw(&sponsor, &token, &600);
+        assert_eq!(remaining, 0);
+        assert_eq!(client.deposit_balance(&sponsor, &token), 0);
+        assert_eq!(token::Client::new(&env, &token).balance(&sponsor), 1000);
+    }
+
+    #[test]
+    fn owner_cannot_withdraw_sponsor_balances() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, Paymaster);
+        let client = PaymasterClient::new(&env, &contract_id);
+        let owner = Address::generate(&env);
+        let sponsor = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract(token_admin);
+        client.initialize(&owner, &100);
+
+        env.mock_all_auths();
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        token_client.mint(&sponsor, &1000);
+        client.deposit(&sponsor, &token, &1000);
+
+        // Without the sponsor's authorization, the owner cannot withdraw the
+        // sponsor's deposit.
+        env.set_auths(&[]);
+        let res = client.try_withdraw(&sponsor, &token, &1000);
+        assert!(res.is_err());
+        assert_eq!(client.deposit_balance(&sponsor, &token), 1000);
+        assert_eq!(
+            token::Client::new(&env, &token).balance(&contract_id),
+            1000
+        );
+    }
+
+    #[test]
+    fn accounting_invariant_contract_balance_covers_deposits() {
+        let (env, client, _owner, token) = setup();
+        let contract_id = client.address.clone();
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        let token_view = token::Client::new(&env, &token);
+
+        let sponsor_a = Address::generate(&env);
+        let sponsor_b = Address::generate(&env);
+        let user = Address::generate(&env);
+
+        token_client.mint(&sponsor_a, &1000);
+        token_client.mint(&sponsor_b, &500);
+        client.deposit(&sponsor_a, &token, &1000);
+        client.deposit(&sponsor_b, &token, &500);
+
+        let target = Address::generate(&env);
+        let fn_name = Symbol::new(&env, "fn");
+        client.set_allowed_target(&sponsor_a, &target, &fn_name);
+        client.sponsor_invocation(&sponsor_a, &user, &target, &fn_name, &token, &100);
+
+        client.withdraw(&sponsor_b, &token, &200);
+
+        let total_deposits =
+            client.deposit_balance(&sponsor_a, &token) + client.deposit_balance(&sponsor_b, &token);
+        assert_eq!(total_deposits, 1200);
+        assert!(token_view.balance(&contract_id) >= total_deposits);
     }
 
     #[test]
