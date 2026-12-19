@@ -20,6 +20,7 @@ interface E2EConfig {
 let client: LumenClient | null = null;
 let config: E2EConfig | null = null;
 let currentWalletId: string | null = null;
+let appliedPolicyLimit: string | null = null;
 
 // UI Elements
 const clientStatus = document.getElementById("client-status")!;
@@ -47,6 +48,64 @@ const policyStatus = document.getElementById("policy-status")!;
 const btnTestPolicyRejection = document.getElementById("btn-test-policy-rejection") as HTMLButtonElement;
 const policyResult = document.getElementById("policy-result")!;
 const policyError = document.getElementById("policy-error")!;
+
+// Verify required policy elements exist and are wired
+for (const [name, el] of [
+  ["policy-limit", inputPolicyLimit],
+  ["btn-apply-policy", btnApplyPolicy],
+  ["policy-status", policyStatus],
+  ["btn-test-policy-rejection", btnTestPolicyRejection],
+  ["policy-result", policyResult],
+  ["policy-error", policyError],
+] as const) {
+  if (!el) {
+    console.error(`Missing required policy element: ${name}`);
+  }
+}
+
+/**
+ * Extract a human-readable policy denial reason from an error or server response.
+ */
+function extractPolicyReason(err: any): string {
+  const candidates = [
+    err?.response?.data?.reason,
+    err?.response?.data?.error,
+    err?.response?.data?.message,
+    err?.data?.reason,
+    err?.data?.error,
+    err?.data?.message,
+    err?.reason,
+    err?.error,
+    err?.message,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim().length > 0) {
+      return c.trim();
+    }
+  }
+  return "Payment rejected by policy";
+}
+
+/**
+ * Determine whether an error represents a policy denial.
+ */
+function isPolicyDenial(err: any): boolean {
+  const status = err?.status ?? err?.statusCode ?? err?.response?.status;
+  if (status === 403 || status === 422) return true;
+  const text = extractPolicyReason(err).toLowerCase();
+  return text.includes("policy") || text.includes("limit") || text.includes("exceed");
+}
+
+/**
+ * Compute an amount guaranteed to exceed the configured spend limit.
+ */
+function overLimitAmount(limit: string | null): string {
+  const parsed = limit ? Number(limit) : NaN;
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return "1000.0";
+  }
+  return (parsed * 2 + 1).toFixed(2);
+}
 
 async function init() {
   try {
@@ -150,7 +209,10 @@ btnSendPayment.addEventListener("click", async () => {
     paymentStatus.textContent = "success";
   } catch (err: any) {
     paymentStatus.textContent = "failed";
-    paymentError.textContent = err.message;
+    paymentHash.textContent = "-";
+    paymentError.textContent = isPolicyDenial(err)
+      ? extractPolicyReason(err)
+      : err.message;
     console.error("Payment submission error:", err);
   } finally {
     btnSendPayment.disabled = false;
@@ -190,6 +252,7 @@ btnApplyPolicy.addEventListener("click", async () => {
       throw new Error(data.error ?? "Failed to configure policy");
     }
 
+    appliedPolicyLimit = limit;
     policyStatus.textContent = "applied";
   } catch (err: any) {
     policyStatus.textContent = "error";
@@ -205,14 +268,25 @@ btnTestPolicyRejection.addEventListener("click", async () => {
 
   policyResult.textContent = "submitting...";
   policyError.textContent = "";
+  paymentHash.textContent = "-";
+
+  const limit = appliedPolicyLimit ?? inputPolicyLimit.value.trim() ?? null;
+  const amount = overLimitAmount(limit);
 
   try {
-    // Attempting to send 10 XLM which exceeds the 5 XLM policy limit
-    await client.sendPayment(currentWalletId, config.destinationPublicKey, "XLM", "10.0");
+    // Attempting to send an amount guaranteed to exceed the configured policy limit
+    const result = await client.sendPayment(
+      currentWalletId,
+      config.destinationPublicKey,
+      "XLM",
+      amount,
+    );
     policyResult.textContent = "unexpected_success";
+    paymentHash.textContent = result.hash;
   } catch (err: any) {
     policyResult.textContent = "rejected";
-    policyError.textContent = err.message;
+    paymentHash.textContent = "-";
+    policyError.textContent = extractPolicyReason(err);
   }
 });
 

@@ -40,11 +40,31 @@ pub struct SmartAccount;
 impl SmartAccount {
     /// Stores the weighted signer set. The threshold must be reachable by the
     /// combined weight of all signers so the account can never be bricked.
-    pub fn init(env: Env, signers: Map<Address, u32>, threshold: u32) -> Result<(), Error> {
+    ///
+    /// Authorization: `owner` must be one of the provided signers and must
+    /// authorize this call. This prevents anyone from front-running the
+    /// deployment and claiming the account by calling `init` first.
+    ///
+    /// Deployment note: deploy and `init` must be performed atomically — either
+    /// via a contract constructor or within a single transaction submitted by
+    /// the deployer — so no third party can interleave an `init` call.
+    pub fn init(
+        env: Env,
+        owner: Address,
+        signers: Map<Address, u32>,
+        threshold: u32,
+    ) -> Result<(), Error> {
         let storage = env.storage().instance();
         if storage.has(&DataKey::Signers) {
             return Err(Error::AlreadyInitialized);
         }
+
+        // The owner must be a signer so the account cannot be initialized by
+        // an unrelated party.
+        if !signers.contains_key(owner.clone()) {
+            return Err(Error::UnknownSigner);
+        }
+        owner.require_auth();
 
         // Weights are summed in u64 so no combination of u32 weights can overflow.
         let mut total_weight: u64 = 0;

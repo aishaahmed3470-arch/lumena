@@ -82,6 +82,7 @@ impl MpcVerifier {
         if env.storage().instance().has(&DataKey::Admin) {
             panic_with_error!(&env, Error::AlreadyInitialized);
         }
+        admin.require_auth();
         if threshold == 0 {
             panic_with_error!(&env, Error::InvalidThreshold);
         }
