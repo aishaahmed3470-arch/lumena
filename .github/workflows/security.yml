@@ -107,3 +107,47 @@ jobs:
         # vulnerabilities. Moderate and low findings are surfaced but do not
         # block the pipeline.
         run: pnpm audit --audit-level=high
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Extended fuzz run — scheduled only, with a much larger iteration budget
+  # than the bounded run performed by `pnpm test`.
+  # ─────────────────────────────────────────────────────────────────────────────
+  fuzz:
+    name: Extended Fuzz Run
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+
+      - name: Cache pnpm dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run extended core fuzz harness
+        env:
+          # Longer budget than the bounded CI run in `pnpm test`.
+          FUZZ_ITERATIONS: "50000"
+        run: pnpm --filter @core test -- src/__tests__/fuzz

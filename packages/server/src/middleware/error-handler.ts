@@ -34,6 +34,12 @@ export function sanitizeErrorMessage(message: string): string {
 }
 
 /**
+ * Link to the troubleshooting guide included in every error response so
+ * clients can look up causes and fixes for common failures.
+ */
+export const TROUBLESHOOTING_DOCS_URL = 'docs/troubleshooting.md';
+
+/**
  * Build the client-facing error payload. In production we never expose stack
  * traces or internal details; in other environments we keep them for debugging.
  */
@@ -45,6 +51,7 @@ export function buildErrorResponse(
   const payload: Record<string, unknown> = {
     error: isProduction ? sanitizeErrorMessage(err.message) : err.message,
     statusCode,
+    docs: TROUBLESHOOTING_DOCS_URL,
   };
 
   if (!isProduction && err.stack) {

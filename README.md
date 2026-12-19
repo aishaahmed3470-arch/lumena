@@ -196,6 +196,8 @@ Step-by-step guides for common integration patterns:
 | Guide | Description |
 | --- | --- |
 | [Gasless Transactions](docs/guides/gasless-transactions.md) | End-to-end walkthrough of Stellar Fee-Bump (CAP-0015) and how Lumen abstracts gas fees — with code examples for `@lumen/web-sdk`, `@lumen/react`, and the raw REST API. |
+| [Production Deployment](docs/guides/deployment.md) | End-to-end guide to running the server in production: Docker Compose, Redis for sequences/rate limits, secrets management, reverse proxy, health probes, Prometheus scraping, and upgrade/rollback. |
+| [Troubleshooting](docs/troubleshooting.md) | Common error codes and messages (policy denied, `tx_bad_seq`, fee-bump rejected, KMS permission errors, CORS) mapped to causes and fixes. |
 | [Glossary](docs/glossary.md) | Glossary of terms: seedless, gasless, sponsorship, 2-of-2, co-sign, and more. |
 | [FAQ](docs/faq.md) | Frequently asked questions. |
 

@@ -167,6 +167,74 @@ The server returns the same information in its error envelope with status `400`:
 | `op_entry_archived` | A contract ledger entry has been archived. | Restore the archived entry before invoking the contract. |
 | `op_insufficient_refundable_fee` | The refundable fee is too low for the contract invocation. | Re-simulate the transaction and increase the resource fee. |
 
+## Common errors: cause and fix
+
+This section maps the errors you are most likely to hit in production to their
+cause and the fix. Entries are grouped by area and keyed by the error code or
+message you will see in logs, API responses or thrown errors.
+
+### Policy and authorization
+
+| Error code / message | Cause | Fix |
+| --- | --- | --- |
+| `POLICY_DENIED` | The wallet policy rejected the request — the amount, destination, asset or operation type is outside the limits configured for the wallet. | Inspect the `reason` on the error (see `policy/reason-codes.ts`) and either adjust the request or update the wallet policy. |
+| `POLICY_NOT_FOUND` | No policy is configured for the wallet, so the policy engine cannot evaluate the request. | Create a policy for the wallet before sending, or disable policy enforcement for that wallet. |
+| `POLICY_AMOUNT_EXCEEDED` | The requested amount is above the per-transaction or daily limit in the wallet policy. | Lower the amount, split it into several transactions, or raise the limit in the policy. |
+| `POLICY_DESTINATION_NOT_ALLOWED` | The destination address is not on the wallet's allowlist. | Add the destination to the allowlist or send to an approved address. |
+| `POLICY_ASSET_NOT_ALLOWED` | The asset is not permitted by the wallet policy. | Add the asset to the policy's allowed assets or use an approved asset. |
+| `POLICY_OPERATION_NOT_ALLOWED` | The operation type (e.g. `setOptions`, `accountMerge`) is not permitted by the policy. | Remove the operation or explicitly allow it in the policy. |
+| `POLICY_EXPIRED` | The policy has an expiry time that has passed. | Renew or replace the policy, then resubmit the request. |
+
+### Transaction submission
+
+| Error code / message | Cause | Fix |
+| --- | --- | --- |
+| `tx_bad_seq` | The transaction's sequence number does not match the source account's current sequence — usually a stale account object, a concurrent submission, or a retry of an already-submitted transaction. | Reload the source account (`loadAccount`), rebuild and re-sign the transaction, and resubmit. Serialize submissions per source account. |
+| `tx_fee_bump_inner_failed` | The fee-bump wrapper was accepted but the inner transaction failed. | Inspect the inner transaction result codes (`parseResultCodes` reports the first failing operation) and fix the underlying operation. |
+| `tx_insufficient_fee` | The fee (or fee-bump max fee) is below what the network currently requires. | Increase the fee / `maxFee` and resubmit; consider using fee-bump with a higher cap. |
+| `tx_bad_auth` | Required signatures are missing or invalid — wrong signer, wrong network passphrase, or a signature over a different transaction hash. | Verify every required signer signed, that the network passphrase matches the target network, and that the transaction was not modified after signing. |
+| `tx_too_late` | The transaction's time bounds expired before it reached the ledger. | Rebuild and re-sign the transaction with fresh time bounds and resubmit. |
+| `tx_insufficient_balance` | The fee would push the source account below its minimum reserve. | Fund the source account with more XLM or reduce the fee. |
+| `tx_soroban_invalid` | Soroban transaction data (footprint, resources, auth) is invalid or stale. | Re-simulate the transaction and apply the returned resources and auth entries before signing. |
+| `op_underfunded` | The source account does not have enough of the asset to cover the operation. | Fund the account or reduce the amount. |
+| `op_no_trust` / `op_src_no_trust` | The destination (or source) account has no trustline for the asset. | Have the account establish a trustline for the asset before sending. |
+| `op_low_reserve` | The operation would leave the account below its minimum XLM reserve. | Fund the account with more XLM or reduce the amount. |
+| `op_entry_archived` | A Soroban contract ledger entry referenced by the transaction has been archived. | Restore the archived entry (e.g. via `RestoreFootprint`) before invoking the contract. |
+
+### Signers and KMS
+
+| Error code / message | Cause | Fix |
+| --- | --- | --- |
+| `SIGNER_UNAVAILABLE` | The configured signer (KMS, HSM or remote signer service) could not be reached. | Check network connectivity, endpoint configuration and that the signer service is running. |
+| `SIGNER_REJECTED` | The signer refused to sign the payload — typically a key policy or signing constraint. | Review the signer's policy and the payload being signed. |
+| AWS KMS `AccessDeniedException` / `NotAuthorizedException` | The IAM principal used by the server lacks `kms:Sign` (or `kms:GetPublicKey`) on the key, or the key policy does not allow it. | Grant the principal the required KMS permissions on the key ARN and verify the key policy allows the account/role. |
+| AWS KMS `KMSInvalidStateException` / `DisabledException` | The KMS key is disabled, pending deletion or not yet enabled. | Enable the key (or cancel deletion) and retry. |
+| GCP KMS `PERMISSION_DENIED` | The service account lacks `cloudkms.cryptoKeyVersions.useToSign` on the key. | Grant the `roles/cloudkms.cryptoKeySigner` role on the key to the service account. |
+| Azure Key Vault `Forbidden` / `403` | The managed identity or service principal lacks the `sign` permission on the key. | Assign the `Key Vault Crypto User` role (or an access policy granting `sign`) to the identity. |
+| HashiCorp Vault `permission denied` | The Vault token or AppRole lacks a policy allowing `transit/sign` on the key. | Attach a Vault policy granting `update` on `transit/sign/<key>` and re-authenticate. |
+| Vault `Vault is sealed` | The Vault instance is sealed and cannot serve signing requests. | Unseal Vault (or restore its auto-unseal configuration) and retry. |
+
+### Network, Redis and sequence handling
+
+| Error code / message | Cause | Fix |
+| --- | --- | --- |
+| `NETWORK_TIMEOUT` | The request exceeded its timeout or was aborted via an `AbortSignal`. | Retry with `withRetry` and a longer timeout; check connectivity to Horizon. |
+| `NETWORK_RATE_LIMITED` | Horizon or an upstream service returned a rate-limit response. | Back off and retry later; reduce submission concurrency. |
+| `NETWORK_ERROR` | A transport-level failure talking to Horizon or another service. | Retry the request and check connectivity and DNS resolution. |
+| Redis `ECONNREFUSED` / `Connection is closed` | The Redis instance used for sequence management or rate limiting is unreachable. | Verify the Redis URL, that Redis is running, and that network/firewall rules allow access. |
+| Redis `READONLY` | The client is connected to a Redis replica instead of the primary. | Point the connection string at the primary (or a failover-aware endpoint). |
+| Sequence allocation conflict (`sequence already allocated`) | Two workers tried to allocate the same sequence number for a source account. | Ensure sequence allocation goes through the shared Redis allocator and that workers use distinct source accounts or the allocator's locking. |
+
+### HTTP API, CORS and health probes
+
+| Error code / message | Cause | Fix |
+| --- | --- | --- |
+| Browser CORS error (`No 'Access-Control-Allow-Origin' header`) | The request origin is not in the server's CORS allowlist. | Add the origin to the CORS allowlist and reload configuration with `SIGHUP` (see above). |
+| CORS preflight `OPTIONS` returns `403` | The preflight request's method or headers are not permitted by the CORS configuration. | Allow the method/headers in the CORS configuration or send a simpler request. |
+| `400` with `{ "code": "op_underfunded", ... }` | The submitted transaction failed with a Stellar result code; the envelope carries `code`, `operationIndex` and `hint`. | Use the `hint` field and the result-code tables above to fix the transaction. |
+| Health probe `503` on `/health` | A dependency (Horizon, Redis or the signer) failed its readiness check. | Inspect the probe response body for the failing dependency and restore it; check logs for the underlying error. |
+| Health probe timeout | The health endpoint did not respond within the probe's timeout, often because a dependency call is hanging. | Check dependency latency and network reachability; increase the probe timeout only as a stopgap. |
+
 ## Reloading configuration with SIGHUP
 
 Non-critical settings can be reloaded without restarting the server by sending
