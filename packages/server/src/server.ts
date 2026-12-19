@@ -284,6 +284,12 @@ export interface ServerOpts {
   /**
    * Optional SEP-10 web authentication configuration. When provided, the
    * `/auth` router (challenge + token) is mounted.
+   *
+   * #641 — consumed-challenge state is shared across server instances via
+   * Redis when `redis` is configured (or `sep10.challengeStore` is supplied
+   * explicitly). When Redis is configured but unavailable, challenge
+   * consumption fails closed (the challenge is rejected) rather than allowing
+   * a replay.
    */
   sep10?: Sep10Config;
   /**
@@ -457,6 +463,38 @@ function getPackageVersion(): string {
     // fallback
   }
   return process.env.npm_package_version || "0.1.0";
+}
+
+/**
+ * #642/#643/#644 — parses a Stellar transaction envelope from a request body
+ * field, throwing a ValidationError when it is missing or malformed.
+ */
+function parseTransactionXdr(xdrValue: unknown, networkPassphrase: string): Transaction {
+  if (typeof xdrValue !== "string" || xdrValue.trim() === "") {
+    throw new ValidationError("xdr must be a non-empty string");
+  }
+  try {
+    const parsed = TransactionBuilder.fromXDR(xdrValue, networkPassphrase);
+    if (!(parsed instanceof Transaction)) {
+      throw new Error("not a Transaction");
+    }
+    return parsed;
+  } catch {
+    throw new ValidationError("xdr must be a valid Stellar transaction envelope");
+  }
+}
+
+/** Reads an optional positive-integer version from a request body. */
+function parseOptionalVersion(body: unknown): number | undefined {
+  const versionValue =
+    typeof body === "object" && body !== null && "version" in body
+      ? (body as { version?: unknown }).version
+      : undefined;
+  if (versionValue === undefined) return undefined;
+  if (typeof versionValue !== "number" || !Number.isInteger(versionValue) || versionValue < 1) {
+    throw new ValidationError("version must be a positive integer");
+  }
+  return versionValue;
 }
 
 /** Creates the Lumen API server, service graph, and policy engine. */
@@ -887,13 +925,27 @@ return 1
   app.use("/docs", swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
   // #235 — SEP-10 web authentication (challenge + token issuance).
+  // #641 — consumed-challenge state is shared across server instances through
+  // Redis when configured. When Redis is configured but unavailable, the
+  // Redis-backed store fails closed (challenge consumption is rejected) so a
+  // challenge can never be replayed across instances.
   if (opts.sep10) {
+    const sep10ChallengeStore: Sep10ChallengeStore | undefined =
+      opts.sep10.challengeStore ??
+      (redis
+        ? createRedisChallengeStore(redis, {
+            keyPrefix: opts.sep10.challengeStoreKeyPrefix,
+            failClosed: true,
+          })
+        : undefined);
+
     app.use(
       "/auth",
       createSep10Router({
         ...opts.sep10,
         client,
         signer: opts.sep10.signer ?? opts.cosignerSigner,
+        challengeStore: sep10ChallengeStore,
       }),
     );
   }
@@ -943,7 +995,6 @@ return 1
         network: requestNetwork.network,
         version: getPackageVersion(),
       });
-      res.status(report.healthy ? 200 : 503).json(report);
     }),
   );
 
