@@ -10,7 +10,9 @@ const { logger } = await import("./logger.js");
 import type { Signer } from "@lumen/types";
 import { logger } from "./logger.js";
 import { registerShutdownHandlers } from "./lifecycle.js";
+import { envSchema } from "./env.js";
 
+envSchema.parse(process.env);
 /**
  * SIGNER_PROVIDER controls how private keys are accessed:
  *
