@@ -16,6 +16,7 @@
  */
 
 import {
+  Account,
   MuxedAccount,
   StrKey,
   Operation,
@@ -100,10 +101,7 @@ export function encodeMuxedAddress(basePublicKey: string, memoId: bigint): strin
     throw new Error(`encodeMuxedAddress: invalid G-address "${basePublicKey}"`);
   }
 
-  const muxed = new MuxedAccount(
-    { id: memoId.toString(), accountId: basePublicKey } as any,
-    memoId.toString(),
-  );
+  const muxed = new MuxedAccount(new Account(basePublicKey, '0'), memoId.toString());
 
   return muxed.accountId();
 }

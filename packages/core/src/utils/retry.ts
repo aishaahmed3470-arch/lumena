@@ -291,7 +291,7 @@ function createAbortError(signal?: AbortSignal): Error {
   return error;
 }
 
-function throwIfAborted(signal?: AbortSignal): void {
+export function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw createAbortError(signal);
   }
@@ -393,3 +393,8 @@ export async function retry<T>(
 
   throw lastError;
 }
+/** Alias of {@link delay}. */
+export const sleep = delay;
+
+/** Alias of {@link retry}. */
+export const withRetry = retry;

@@ -11,10 +11,25 @@
  * subscription, replaying the last cursor per topic so no events are dropped.
  */
 
-import {
-  computeBackoffDelay,
-  type BackoffOptions,
-} from '../../utils/retry';
+interface BackoffOptions {
+  initialDelayMs: number;
+  maxDelayMs: number;
+  factor: number;
+  jitterRatio: number;
+}
+
+function computeBackoffDelay(attempt: number, opts: BackoffOptions): number {
+  const base = Math.min(
+    opts.initialDelayMs * Math.pow(opts.factor, Math.max(0, attempt)),
+    opts.maxDelayMs,
+  );
+  const jitter = Math.min(Math.max(opts.jitterRatio, 0), 1);
+  if (jitter === 0) {
+    return Math.round(base);
+  }
+  const factor = 1 + (Math.random() * 2 - 1) * jitter;
+  return Math.round(Math.min(Math.max(base * factor, 0), opts.maxDelayMs));
+}
 
 export type StreamTopic = 'payments' | 'account' | 'contract' | 'transaction';
 
