@@ -24,6 +24,7 @@
     "lint": "eslint src/",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "publint": "publint",
     "attw": "attw --pack .",
     "validate": "npm run publint && npm run attw"
@@ -41,9 +42,14 @@
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.17.0",
+    "@testing-library/react": "^16.0.0",
     "@types/react": "^19.0.0",
+    "@vitest/coverage-v8": "^5.0.0",
     "expo-secure-store": "^14.0.0",
+    "jsdom": "^30.0.1",
     "publint": "^0.3.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
     "react-native-quick-crypto": "^1.0.7",
     "tsup": "^8.3.0",
     "typescript": "^5.8.0",
