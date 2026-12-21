@@ -3,7 +3,9 @@ resolver = "2"
 members = [
     "paymaster",
     "session-keys",
+    "smart-account",
     "social-recovery",
+    "spend-policy",
     "token-sep41",
 ]
 

@@ -14,6 +14,7 @@ pub enum DataKey {
     Spent(Address, Address, u32),
     SpendLimit(Address, Address),
     Unlimited(Address, Address),
+    AllowedTarget(Address, Address, Symbol),
 }
 
 #[contracterror]
@@ -38,6 +39,12 @@ pub enum PaymasterError {
     InvalidEpochLength = 8,
     /// The default spend limit was zero or out of the allowed range.
     InvalidDefaultLimit = 9,
+    /// The `(contract, function_name)` target is not allowlisted for the sponsor.
+    TargetNotAllowed = 10,
+    /// An arithmetic operation overflowed.
+    Overflow = 11,
+    /// An arithmetic operation underflowed.
+    Underflow = 12,
 }
 
 /// Minimum allowed epoch length (in ledgers).
@@ -387,6 +394,9 @@ impl Paymaster {
         let new_balance = balance
             .checked_sub(max_fee)
             .ok_or(PaymasterError::Underflow)?;
+        let new_spent = spent
+            .checked_add(max_fee)
+            .ok_or(PaymasterError::Overflow)?;
 
         env.storage().persistent().set(&deposit_key, &new_balance);
         env.storage().persistent().set(&spent_key, &new_spent);
@@ -448,7 +458,7 @@ impl Paymaster {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Events;
+    use soroban_sdk::testutils::{Address as _, Events};
     use soroban_sdk::{vec, Env, IntoVal, String, Symbol, Val};
 
     fn setup() -> (Env, PaymasterClient<'static>, Address, Address) {
@@ -726,3 +736,6 @@ mod tests {
         assert_eq!(last.2, payload);
     }
 }
+
+#[cfg(test)]
+mod test;
