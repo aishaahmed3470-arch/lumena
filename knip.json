@@ -1,0 +1,13 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "workspaces": {
+    ".": {
+      "ignore": ["docs/**", "contracts/**", "examples/**"]
+    }
+  },
+  "ignore": [
+    "packages/*/src/__tests__/**",
+    "packages/*/src/**/*.test.ts",
+    "packages/*/src/**/*.spec.ts"
+  ]
+}

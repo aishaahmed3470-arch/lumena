@@ -13,7 +13,7 @@ The CI workflow triggers on:
 ### Pipeline Stages
 
 1. **Checkout Repository**: Clones repository code with submodules if any.
-2. **Setup Node.js 20**: Sets up the Node.js runtime environment.
+2. **Node.js matrix**: Runs the pipeline on Node.js 20 and 22 with fail-fast disabled.
 3. **Install pnpm 9**: Installs the configured pnpm package manager.
 4. **Cache Dependencies**: Uses GitHub cache action to cache pnpm store directory based on lockfile hash.
 5. **Install Dependencies**: Executes `pnpm install --frozen-lockfile` to ensure exact dependency resolution.

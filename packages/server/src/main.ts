@@ -24,6 +24,7 @@ import { validateStartupNetworkPassphrase } from "./networkPassphrase.js";
 const config = loadConfig(process.env);
 logger.setLevel?.(config.logLevel);
 
+envSchema.parse(process.env);
 /**
  * SIGNER_PROVIDER controls how private keys are accessed:
  *

@@ -1,0 +1,4 @@
+{
+  "description": "Initial Knip baseline. Resolve reported unused files, exports, and dependencies rather than adding suppressions.",
+  "issues": []
+}

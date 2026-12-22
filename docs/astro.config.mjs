@@ -13,12 +13,7 @@ export default defineConfig({
     starlight({
       title: 'Lumen Documentation',
       description:
-        'Cohesive, searchable documentation for Lumen with live code examples and an embedded interactive playground.',
-      logo: {
-        src: './src/assets/logo.svg',
-        replacesTitle: false,
-      },
-      favicon: '/favicon.svg',
+        'Cohesive, searchable documentation for the Lumen Stellar wallet platform.',
       social: {
         github: 'https://github.com/lumen/lumen',
       },
@@ -31,24 +26,10 @@ export default defineConfig({
       pagefind: true,
       // Enable the table of contents and "on this page" navigation.
       tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 4 },
-      // Custom CSS for the embedded interactive code playground.
-      customCss: [
-        './src/styles/custom.css',
-        './src/styles/playground.css',
-      ],
-      // Register the embedded interactive code playground component
-      // so it can be used across guides and API reference pages.
-      components: {
-        // Override the default footer to include the playground mount point.
-        Footer: './src/components/Footer.astro',
-        // Expose the playground as a reusable MDX component.
-        // Usage in MDX: <CodePlayground example="basic-usage" />
-        CodePlayground: './src/components/CodePlayground.astro',
-      },
       // Sidebar / navigation configuration.
       sidebar: [
         {
-          label: 'Getting Started',
+          label: 'Documentation',
           items: [
             { label: 'Introduction', slug: 'index' },
             { label: 'Contributing', slug: 'contributing' },
