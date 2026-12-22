@@ -287,3 +287,12 @@ pnpm --filter @lumen/react clean
 ## License
 
 MIT
+
+## Supported React versions
+
+`@lumen/react` supports **React 18 and React 19** (`peerDependencies: react ^18.0.0 || ^19.0.0`).
+CI runs the build and test suite against both majors.
+
+- `@lumen/react` — client components and hooks (marked `"use client"`).
+- `@lumen/react/server` — RSC-safe helpers (e.g. `parseQrPayload`) with no hooks or DOM access.
+- `@lumen/react/theme.css` — default theme tokens (`--lumen-*` CSS variables, light/dark).

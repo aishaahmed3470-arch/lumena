@@ -1,0 +1,42 @@
+/* @lumen/react default theme — import via `@lumen/react/theme.css`. */
+:root,
+[data-lumen-theme="light"] {
+  --lumen-font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --lumen-primary: #3b5bfd;
+  --lumen-primary-contrast: #ffffff;
+  --lumen-text: #111827;
+  --lumen-text-muted: #6b7280;
+  --lumen-card-bg: #ffffff;
+  --lumen-border: #e5e7eb;
+  --lumen-error: #dc2626;
+  --lumen-overlay: rgba(17, 24, 39, 0.5);
+  --lumen-radius: 12px;
+  --lumen-radius-sm: 6px;
+  --lumen-shadow: 0 10px 30px rgba(17, 24, 39, 0.12);
+}
+
+[data-lumen-theme="dark"] {
+  --lumen-primary: #7c93ff;
+  --lumen-primary-contrast: #0b1020;
+  --lumen-text: #f3f4f6;
+  --lumen-text-muted: #9ca3af;
+  --lumen-card-bg: #111827;
+  --lumen-border: #374151;
+  --lumen-error: #f87171;
+  --lumen-overlay: rgba(0, 0, 0, 0.6);
+  --lumen-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-lumen-theme="light"]) {
+    --lumen-primary: #7c93ff;
+    --lumen-primary-contrast: #0b1020;
+    --lumen-text: #f3f4f6;
+    --lumen-text-muted: #9ca3af;
+    --lumen-card-bg: #111827;
+    --lumen-border: #374151;
+    --lumen-error: #f87171;
+    --lumen-overlay: rgba(0, 0, 0, 0.6);
+    --lumen-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  }
+}

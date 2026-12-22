@@ -221,3 +221,42 @@ jobs:
 
       - name: Run smoke load test
         run: k6 run packages/server/__tests__/load/smoke.js
+
+  react-compat:
+    name: "@lumen/react (React ${{ matrix.react }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        react: ["18", "19"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 9
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install React ${{ matrix.react }}
+        if: matrix.react == '18'
+        run: pnpm --filter "@lumen/react" add -D react@^18 react-dom@^18 @types/react@^18 @types/react-dom@^18
+      - name: Build
+        run: pnpm --filter "@lumen/react..." build
+      - name: Check every exports target exists
+        run: pnpm --filter "@lumen/react" check:exports
+      - name: Pack dry run
+        working-directory: packages/react
+        run: npm pack --dry-run
+      - name: Test
+        run: pnpm --filter "@lumen/react" test
+      - name: Build Storybook
+        if: matrix.react == '19'
+        run: pnpm --filter "@lumen/react" build-storybook
+      - name: Upload Storybook
+        if: matrix.react == '19' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: storybook
+          path: packages/react/storybook-static
