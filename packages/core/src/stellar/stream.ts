@@ -6,12 +6,32 @@
  *  - Horizon account updates
  *  - Soroban RPC contract events
  *
- * The client automatically reconnects on disconnect using exponential
- * backoff with jitter, and re-issues every active subscription, replaying
- * the last cursor per topic so no events are dropped.
+ * The client automatically reconnects on disconnect using the shared
+ * exponential backoff with jitter utilities, and re-issues every active
+ * subscription, replaying the last cursor per topic so no events are dropped.
  */
 
-export type StreamTopic = 'payments' | 'account' | 'contract';
+interface BackoffOptions {
+  initialDelayMs: number;
+  maxDelayMs: number;
+  factor: number;
+  jitterRatio: number;
+}
+
+function computeBackoffDelay(attempt: number, opts: BackoffOptions): number {
+  const base = Math.min(
+    opts.initialDelayMs * Math.pow(opts.factor, Math.max(0, attempt)),
+    opts.maxDelayMs,
+  );
+  const jitter = Math.min(Math.max(opts.jitterRatio, 0), 1);
+  if (jitter === 0) {
+    return Math.round(base);
+  }
+  const factor = 1 + (Math.random() * 2 - 1) * jitter;
+  return Math.round(Math.min(Math.max(base * factor, 0), opts.maxDelayMs));
+}
+
+export type StreamTopic = 'payments' | 'account' | 'contract' | 'transaction';
 
 export type ConnectionState =
   | 'idle'
@@ -50,7 +70,24 @@ export interface ContractEvent {
   raw: unknown;
 }
 
-export type StreamEvent = PaymentEvent | AccountEvent | ContractEvent;
+export type TransactionEventStatus = 'pending' | 'success' | 'failed';
+
+export interface TransactionEvent {
+  id: string;
+  pagingToken: string;
+  type: 'transaction';
+  hash: string;
+  status: TransactionEventStatus;
+  ledger?: number;
+  resultCode?: string;
+  raw: unknown;
+}
+
+export type StreamEvent =
+  | PaymentEvent
+  | AccountEvent
+  | ContractEvent
+  | TransactionEvent;
 
 export interface SubscriptionParams {
   /** Horizon account for payments/account topics. */
@@ -61,6 +98,8 @@ export interface SubscriptionParams {
   topics?: string[];
   /** Optional starting cursor. */
   cursor?: string;
+  /** Transaction hash for the transaction topic. */
+  transactionHash?: string;
 }
 
 export interface Subscription {
@@ -89,6 +128,8 @@ export interface StreamClientOptions {
   /** Timer functions, injectable for testing. */
   setTimeoutFn?: (fn: () => void, ms: number) => unknown;
   clearTimeoutFn?: (handle: unknown) => void;
+  /** Optional abort signal to cancel reconnects and close the client. */
+  signal?: AbortSignal;
 }
 
 export interface WebSocketLike {
@@ -152,6 +193,11 @@ export class StreamClient {
   private readonly webSocketFactory: (url: string) => WebSocketLike;
   private readonly setTimeoutFn: (fn: () => void, ms: number) => unknown;
   private readonly clearTimeoutFn: (handle: unknown) => void;
+  private readonly backoffOptions: BackoffOptions;
+  private readonly signal?: AbortSignal;
+  private readonly onAbort = (): void => {
+    this.close();
+  };
 
   private subscriptions = new Map<string, Subscription>();
   private sockets = new Map<string, WebSocketLike>();
@@ -180,6 +226,20 @@ export class StreamClient {
     this.clearTimeoutFn =
       options.clearTimeoutFn ??
       ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+    this.backoffOptions = {
+      initialDelayMs: this.initialBackoffMs,
+      maxDelayMs: this.maxBackoffMs,
+      factor: this.backoffFactor,
+      jitterRatio: this.jitterRatio,
+    };
+    this.signal = options.signal;
+    if (this.signal) {
+      if (this.signal.aborted) {
+        this.closed = true;
+      } else {
+        this.signal.addEventListener('abort', this.onAbort);
+      }
+    }
   }
 
   /** Current connection state. */
@@ -207,7 +267,7 @@ export class StreamClient {
    * Subscribe to a stream topic. Returns the subscription id.
    */
   subscribe(topic: StreamTopic, params: SubscriptionParams = {}): string {
-    if (this.closed) {
+    if (this.closed || this.signal?.aborted) {
       throw new Error('StreamClient is closed');
     }
     const id = nextSubscriptionId();
@@ -245,6 +305,9 @@ export class StreamClient {
 
   /** Close all subscriptions and stop reconnecting. */
   close(): void {
+    if (this.signal) {
+      this.signal.removeEventListener('abort', this.onAbort);
+    }
     this.closed = true;
     if (this.reconnectTimer !== null) {
       this.clearTimeoutFn(this.reconnectTimer);
@@ -309,6 +372,14 @@ export class StreamClient {
     if (topic === 'contract') {
       return toWebSocketUrl(this.sorobanUrl, '/events');
     }
+    if (topic === 'transaction') {
+      const hash = params.transactionHash ?? '';
+      const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+      return toWebSocketUrl(
+        this.horizonUrl,
+        `/transactions/${encodeURIComponent(hash)}${query}`,
+      );
+    }
     if (topic === 'account') {
       const account = params.account ?? '';
       const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
@@ -340,6 +411,14 @@ export class StreamClient {
         },
       });
     }
+    if (topic === 'transaction') {
+      return JSON.stringify({
+        type: 'subscribe',
+        topic,
+        transactionHash: params.transactionHash,
+        cursor,
+      });
+    }
     return JSON.stringify({
       type: 'subscribe',
       topic,
@@ -349,7 +428,7 @@ export class StreamClient {
   }
 
   private openSubscription(subscription: Subscription): void {
-    if (this.closed || !subscription.active) {
+    if (this.closed || this.signal?.aborted || !subscription.active) {
       return;
     }
     let socket: WebSocketLike;
@@ -367,7 +446,7 @@ export class StreamClient {
     }
 
     socket.onopen = () => {
-      if (this.closed || !subscription.active) {
+      if (this.closed || this.signal?.aborted || !subscription.active) {
         return;
       }
       try {
@@ -389,7 +468,7 @@ export class StreamClient {
 
     socket.onclose = () => {
       this.sockets.delete(subscription.id);
-      if (this.closed || !subscription.active) {
+      if (this.closed || this.signal?.aborted || !subscription.active) {
         return;
       }
       this.scheduleReconnect();
@@ -437,6 +516,47 @@ export class StreamClient {
       };
     }
 
+    if (subscription.topic === 'transaction') {
+      const rawStatus: unknown =
+        parsed?.status ?? parsed?.state ?? parsed?.result?.status;
+      let status: TransactionEventStatus = 'pending';
+      if (rawStatus === 'success' || rawStatus === 'confirmed') {
+        status = 'success';
+      } else if (
+        rawStatus === 'failed' ||
+        rawStatus === 'error' ||
+        rawStatus === 'rejected'
+      ) {
+        status = 'failed';
+      }
+      const ledgerRaw = parsed?.ledger ?? parsed?.ledger_attr ?? parsed?.ledgerAttr;
+      const ledger =
+        typeof ledgerRaw === 'number'
+          ? ledgerRaw
+          : typeof ledgerRaw === 'string' && ledgerRaw.trim() !== ''
+            ? Number(ledgerRaw)
+            : undefined;
+      return {
+        id,
+        pagingToken,
+        type: 'transaction',
+        hash:
+          parsed?.hash ??
+          parsed?.transaction_hash ??
+          parsed?.transactionHash ??
+          subscription.params.transactionHash ??
+          '',
+        status,
+        ledger: Number.isFinite(ledger) ? ledger : undefined,
+        resultCode:
+          parsed?.result_code ??
+          parsed?.resultCode ??
+          parsed?.result?.code ??
+          undefined,
+        raw: parsed,
+      };
+    }
+
     if (subscription.topic === 'account') {
       return {
         id,
@@ -464,23 +584,30 @@ export class StreamClient {
     if (this.closed || this.reconnectTimer !== null) {
       return;
     }
+    if (this.signal?.aborted) {
+      this.close();
+      return;
+    }
     if (this.subscriptions.size === 0) {
       this.setState('idle');
       return;
     }
     this.setState('reconnecting');
 
-    const delay = this.computeBackoff(this.reconnectAttempts);
+    const delay = computeBackoffDelay(this.reconnectAttempts, this.backoffOptions);
     this.reconnectAttempts += 1;
 
     this.reconnectTimer = this.setTimeoutFn(() => {
       this.reconnectTimer = null;
+      if (this.closed || this.signal?.aborted) {
+        return;
+      }
       this.reconnectAll();
     }, delay);
   }
 
   private reconnectAll(): void {
-    if (this.closed) {
+    if (this.closed || this.signal?.aborted) {
       return;
     }
     for (const subscription of this.subscriptions.values()) {
@@ -495,290 +622,115 @@ export class StreamClient {
     }
   }
 
-  private computeBackoff(attempt: number): number {
-    const base = this.initialBackoffMs * Math.pow(this.backoffFactor, attempt);
-    const capped = Math.min(base, this.maxBackoffMs);
-    const jitter = capped * this.jitterRatio * (Math.random() * 2 - 1);
-    return Math.max(0, Math.round(capped + jitter));
+  /**
+   * Track a submitted transaction from pending to its final state.
+   *
+   * Subscribes to the `transaction` topic for the given hash and resolves with
+   * the first terminal event (`success` or `failed`). Pending events are
+   * forwarded to the `event` listeners as they arrive. Rejects on timeout,
+   * abort, or client close. The subscription is always cleaned up.
+   */
+  trackTransaction(
+    transactionHash: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<TransactionEvent> {
+    if (!transactionHash || typeof transactionHash !== 'string') {
+      return Promise.reject(new Error('transactionHash is required'));
+    }
+    if (this.closed || this.signal?.aborted) {
+      return Promise.reject(new Error('StreamClient is closed'));
+    }
+
+    return new Promise<TransactionEvent>((resolve, reject) => {
+      let settled = false;
+      let subscriptionId: string | null = null;
+      let timeoutHandle: unknown = null;
+      let offEvent: (() => void) | null = null;
+      let offError: (() => void) | null = null;
+      let offState: (() => void) | null = null;
+
+      const cleanup = (): void => {
+        if (timeoutHandle !== null) {
+          this.clearTimeoutFn(timeoutHandle);
+          timeoutHandle = null;
+        }
+        if (offEvent) {
+          offEvent();
+          offEvent = null;
+        }
+        if (offError) {
+          offError();
+          offError = null;
+        }
+        if (offState) {
+          offState();
+          offState = null;
+        }
+        if (subscriptionId !== null) {
+          this.unsubscribe(subscriptionId);
+          subscriptionId = null;
+        }
+      };
+
+      const finish = (event: TransactionEvent): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(event);
+      };
+
+      const fail = (err: unknown): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+
+      offEvent = this.on('event', (event, subscription) => {
+        if (subscription.id !== subscriptionId) {
+          return;
+        }
+        if (event.type !== 'transaction') {
+          return;
+        }
+        if (event.status === 'success' || event.status === 'failed') {
+          finish(event);
+        }
+      });
+
+      offError = this.on('error', (err) => {
+        fail(err);
+      });
+
+      offState = this.on('state', (state) => {
+        if (state === 'closed') {
+          fail(new Error('StreamClient closed while tracking transaction'));
+        }
+      });
+
+      const timeoutMs = options.timeoutMs;
+      if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+        timeoutHandle = this.setTimeoutFn(() => {
+          fail(
+            new Error(
+              `Timed out tracking transaction ${transactionHash} after ${timeoutMs}ms`,
+            ),
+          );
+        }, timeoutMs);
+      }
+
+      try {
+        subscriptionId = this.subscribe('transaction', { transactionHash });
+      } catch (err) {
+        fail(err);
+      }
+    });
   }
+
 }
 
 export default StreamClient;
-```
-
-Now the unit tests:
-
-```typescript
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import {
-  StreamClient,
-  WebSocketLike,
-  StreamEvent,
-  ConnectionState,
-} from '../stream';
-
-class MockWebSocket implements WebSocketLike {
-  static instances: MockWebSocket[] = [];
-  readyState = 0;
-  sent: string[] = [];
-  url: string;
-  onopen: ((ev: unknown) => void) | null = null;
-  onclose: ((ev: unknown) => void) | null = null;
-  onerror: ((ev: unknown) => void) | null = null;
-  onmessage: ((ev: { data: unknown }) => void) | null = null;
-
-  constructor(url: string) {
-    this.url = url;
-    MockWebSocket.instances.push(this);
-  }
-
-  send(data: string): void {
-    this.sent.push(data);
-  }
-
-  close(): void {
-    this.readyState = 3;
-    if (this.onclose) {
-      this.onclose({});
-    }
-  }
-
-  simulateOpen(): void {
-    this.readyState = 1;
-    if (this.onopen) {
-      this.onopen({});
-    }
-  }
-
-  simulateMessage(data: unknown): void {
-    if (this.onmessage) {
-      this.onmessage({ data });
-    }
-  }
-
-  simulateClose(): void {
-    this.readyState = 3;
-    if (this.onclose) {
-      this.onclose({});
-    }
-  }
-}
-
-describe('StreamClient', () => {
-  let timers: Array<{ fn: () => void; ms: number; handle: number }>;
-  let timerId: number;
-
-  beforeEach(() => {
-    MockWebSocket.instances = [];
-    timers = [];
-    timerId = 0;
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  function createClient(overrides: Record<string, unknown> = {}) {
-    return new StreamClient({
-      horizonUrl: 'https://horizon-testnet.stellar.org',
-      sorobanUrl: 'https://soroban-testnet.stellar.org',
-      webSocketFactory: (url: string) => new MockWebSocket(url),
-      setTimeoutFn: (fn: () => void, ms: number) => {
-        const handle = ++timerId;
-        timers.push({ fn, ms, handle });
-        return handle;
-      },
-      clearTimeoutFn: (handle: unknown) => {
-        timers = timers.filter((t) => t.handle !== handle);
-      },
-      ...overrides,
-    });
-  }
-
-  function flushTimers() {
-    const pending = timers;
-    timers = [];
-    for (const t of pending) {
-      t.fn();
-    }
-  }
-
-  it('opens a Horizon payments subscription and emits events', () => {
-    const client = createClient();
-    const events: StreamEvent[] = [];
-    client.on('event', (e) => events.push(e));
-
-    const id = client.subscribe('payments', { account: 'GABC' });
-    expect(MockWebSocket.instances).toHaveLength(1);
-    const ws = MockWebSocket.instances[0];
-    expect(ws.url).toContain('/accounts/GABC/payments');
-
-    ws.simulateOpen();
-    expect(client.getState()).toBe('open');
-    expect(ws.sent).toHaveLength(1);
-
-    ws.simulateMessage(
-      JSON.stringify({
-        id: '1',
-        paging_token: 'cursor-1',
-        from: 'GA',
-        to: 'GB',
-        amount: '10',
-      }),
-    );
-
-    expect(events).toHaveLength(1);
-    expect(events[0].type).toBe('payment');
-    expect(events[0].pagingToken).toBe('cursor-1');
-
-    const subs = client.getSubscriptions();
-    expect(subs[0].cursor).toBe('cursor-1');
-    expect(subs[0].id).toBe(id);
-  });
-
-  it('opens a Soroban contract subscription', () => {
-    const client = createClient();
-    client.subscribe('contract', { contractId: 'C123', topics: ['t1'] });
-    const ws = MockWebSocket.instances[0];
-    expect(ws.url).toContain('/events');
-    ws.simulateOpen();
-    const msg = JSON.parse(ws.sent[0]);
-    expect(msg.method).toBe('subscribe');
-    expect(msg.params.contractId).toBe('C123');
-  });
-
-  it('reconnects on disconnect with exponential backoff', () => {
-    const client = createClient({ initialBackoffMs: 100, jitterRatio: 0 });
-    client.subscribe('payments', { account: 'GABC' });
-    const ws1 = MockWebSocket.instances[0];
-    ws1.simulateOpen();
-    expect(client.getState()).toBe('open');
-
-    ws1.simulateClose();
-    expect(client.getState()).toBe('reconnecting');
-    expect(timers).toHaveLength(1);
-    expect(timers[0].ms).toBe(100);
-
-    flushTimers();
-    expect(MockWebSocket.instances).toHaveLength(2);
-    const ws2 = MockWebSocket.instances[1];
-    ws2.simulateOpen();
-    expect(client.getState()).toBe('open');
-
-    // Second disconnect should back off further.
-    ws2.simulateClose();
-    expect(timers).toHaveLength(1);
-    expect(timers[0].ms).toBe(200);
-  });
-
-  it('resubscribes without dropping state, replaying the last cursor', () => {
-    const client = createClient({ initialBackoffMs: 50, jitterRatio: 0 });
-    client.subscribe('payments', { account: 'GABC' });
-    const ws1 = MockWebSocket.instances[0];
-    ws1.simulateOpen();
-    ws1.simulateMessage(
-      JSON.stringify({ id: '1', paging_token: 'cursor-42', amount: '1' }),
-    );
-
-    ws1.simulateClose();
-    flushTimers();
-
-    expect(MockWebSocket.instances).toHaveLength(2);
-    const ws2 = MockWebSocket.instances[1];
-    expect(ws2.url).toContain('cursor=cursor-42');
-
-    ws2.simulateOpen();
-    const msg = JSON.parse(ws2.sent[0]);
-    expect(msg.cursor).toBe('cursor-42');
-
-    // Subscription registry preserved.
-    const subs = client.getSubscriptions();
-    expect(subs).toHaveLength(1);
-    expect(subs[0].cursor).toBe('cursor-42');
-  });
-
-  it('re-issues all active subscriptions on reconnect', () => {
-    const client = createClient({ initialBackoffMs: 10, jitterRatio: 0 });
-    client.subscribe('payments', { account: 'GABC' });
-    client.subscribe('account', { account: 'GABC' });
-    client.subscribe('contract', { contractId: 'C1' });
-    expect(MockWebSocket.instances).toHaveLength(3);
-
-    MockWebSocket.instances.forEach((ws) => ws.simulateOpen());
-    MockWebSocket.instances[0].simulateClose();
-
-    flushTimers();
-    // Only the closed one should be reopened.
-    expect(MockWebSocket.instances).toHaveLength(4);
-    expect(client.getSubscriptions()).toHaveLength(3);
-  });
-
-  it('emits connection state changes', () => {
-    const client = createClient();
-    const states: ConnectionState[] = [];
-    client.on('state', (s) => states.push(s));
-
-    client.subscribe('payments', { account: 'GABC' });
-    MockWebSocket.instances[0].simulateOpen();
-    MockWebSocket.instances[0].simulateClose();
-
-    expect(states).toContain('connecting');
-    expect(states).toContain('open');
-    expect(states).toContain('reconnecting');
-  });
-
-  it('unsubscribe stops reconnection for that subscription', () => {
-    const client = createClient({ initialBackoffMs: 10, jitterRatio: 0 });
-    const id = client.subscribe('payments', { account: 'GABC' });
-    const ws = MockWebSocket.instances[0];
-    ws.simulateOpen();
-
-    client.unsubscribe(id);
-    expect(client.getSubscriptions()).toHaveLength(0);
-
-    ws.simulateClose();
-    flushTimers();
-    expect(MockWebSocket.instances).toHaveLength(1);
-  });
-
-  it('close stops all reconnection and clears subscriptions', () => {
-    const client = createClient({ initialBackoffMs: 10, jitterRatio: 0 });
-    client.subscribe('payments', { account: 'GABC' });
-    MockWebSocket.instances[0].simulateOpen();
-
-    client.close();
-    expect(client.getState()).toBe('closed');
-    expect(client.getSubscriptions()).toHaveLength(0);
-
-    flushTimers();
-    expect(MockWebSocket.instances).toHaveLength(1);
-  });
-
-  it('caps backoff at maxBackoffMs', () => {
-    const client = createClient({
-      initialBackoffMs: 100,
-      maxBackoffMs: 300,
-      backoffFactor: 2,
-      jitterRatio: 0,
-    });
-    client.subscribe('payments', { account: 'GABC' });
-    let ws = MockWebSocket.instances[0];
-    ws.simulateOpen();
-
-    const delays: number[] = [];
-    for (let i = 0; i < 5; i++) {
-      ws.simulateClose();
-      expect(timers).toHaveLength(1);
-      delays.push(timers[0].ms);
-      flushTimers();
-      ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
-      ws.simulateOpen();
-    }
-
-    expect(delays[0]).toBe(100);
-    expect(delays[1]).toBe(200);
-    expect(delays[2]).toBe(300);
-    expect(delays[3]).toBe(300);
-    expect(delays[4]).toBe(300);
-  });
-});

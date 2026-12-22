@@ -1,11 +1,20 @@
 import type { Keypair, Asset } from "@stellar/stellar-sdk";
-import { Operation, TransactionBuilder, BASE_FEE } from "@stellar/stellar-sdk";
+import { Operation, TransactionBuilder, BASE_FEE, Memo } from "@stellar/stellar-sdk";
 import type { StellarClient } from "../stellar/client.js";
-import { createSponsoredAccount } from "../stellar/account.js";
-import { setupMultisig } from "../stellar/multisig.js";
 import { KeyManager } from "../keys/manager.js";
 import { ContractClient } from "../soroban/client.js";
+import { parseResultCodes, StellarResultError } from "../stellar/result-codes.js";
 import type { ContractSimulationResult, OperationSpec, ScValInput } from "@lumen/types";
+import { LumenError, PolicyDeniedError, SignerError } from "../errors.js";
+import { createWalletAccount } from "./create.js";
+import { sendPayment, buildPaymentTransaction } from "./send.js";
+import { changeTrustline } from "./trust.js";
+import {
+  getInheritanceStatus,
+  requestProxyUpgrade,
+  sendInheritanceHeartbeat,
+  claimInheritance,
+} from "./recovery.js";
 
 export interface WalletOpts {
   client: StellarClient;
@@ -44,6 +53,15 @@ export interface CrossContractValidationResult {
   allowed: boolean;
   /** The call targets that were rejected (empty when `allowed` is true). */
   rejectedTargets: string[];
+}
+
+/** Options for `Wallet.send`. */
+export interface SendOpts {
+  /**
+   * Skip the SEP-0029 memo-required check. Only set this when you are certain
+   * the destination does not need a memo.
+   */
+  skipMemoRequiredCheck?: boolean;
 }
 
 /** Result of a USD spend-limit check performed via the oracle consumer contract. */
@@ -123,14 +141,17 @@ export class Wallet {
 
   /** Returns the on-chain account address after the wallet has been created. */
   get address(): string {
-    if (!this._address) throw new Error("Wallet not created yet");
+    if (!this._address) {
+      throw new LumenError("WALLET_NOT_CREATED", "Wallet not created yet");
+    }
     return this._address;
   }
 
   /** Creates, sponsors, configures multisig for, and stores the wallet account. */
   async create(): Promise<{ address: string; publicKey: string }> {
     if (!this.sponsorKeypair) {
-      throw new Error(
+      throw new SignerError(
+        "SPONSOR_KEYPAIR_REQUIRED",
         "Wallet.create() requires a sponsorKeypair. " +
           "In browser environments, use LumenClient.createWallet() which delegates " +
           "account creation to the backend server (POST /wallet/create) without " +
@@ -142,22 +163,17 @@ export class Wallet {
       this._keypair = this.keyManager.generateKeypair();
     }
 
-    await createSponsoredAccount({
+    const { address } = await createWalletAccount({
       client: this.client,
       sponsorKeypair: this.sponsorKeypair,
-      newAccountKeypair: this._keypair,
-    });
-
-    await setupMultisig({
-      client: this.client,
       accountKeypair: this._keypair,
       coSignerPublicKey: this.serverPublicKey,
     });
 
-    this._address = this._keypair.publicKey();
+    this._address = address;
     this.keyManager.store(this._keypair, "default");
 
-    return { address: this._address, publicKey: this._address };
+    return { address, publicKey: address };
   }
 
   /** Reads the wallet balance for native XLM or the provided Stellar asset. */
@@ -176,94 +192,87 @@ export class Wallet {
   }
 
   /** Builds, signs, and submits a payment from the wallet account. */
-  async send(destination: string, asset: Asset, amount: string): Promise<{ hash: string }> {
-    if (!this._keypair) throw new Error("Wallet not initialized");
+  async send(
+    destination: string,
+    asset: Asset,
+    amount: string,
+    memo?: Memo | string,
+    opts: SendOpts = {},
+  ): Promise<{ hash: string }> {
+    if (!this._keypair) {
+      throw new SignerError("WALLET_NOT_INITIALIZED", "Wallet not initialized");
+    }
     if (!this.serverUrl) {
-      throw new Error("A Lumen server URL is required to send payments through policy enforcement");
-    }
-
-    const signedXdr = await this.buildPaymentTransaction(destination, asset, amount);
-    const cosignResponse = await fetch(`${this.serverUrl}/cosign`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ xdr: signedXdr, walletAddress: this.address }),
-    });
-    if (!cosignResponse.ok) {
-      const details = await cosignResponse.text();
-      throw new Error(
-        `Cosign rejected with status ${cosignResponse.status}${details ? `: ${details}` : ""}`,
+      throw new LumenError(
+        "SERVER_URL_REQUIRED",
+        "A Lumen server URL is required to send payments through policy enforcement",
       );
     }
 
-    const cosignResult: unknown = await cosignResponse.json();
-    if (
-      typeof cosignResult !== "object" ||
-      cosignResult === null ||
-      !("signedXdr" in cosignResult) ||
-      typeof cosignResult.signedXdr !== "string" ||
-      cosignResult.signedXdr.length === 0
-    ) {
-      throw new Error("Cosign response did not contain a signed transaction");
-    }
-
-    const submitResponse = await fetch(`${this.serverUrl}/fee-bump/submit`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ xdr: cosignResult.signedXdr }),
+    const { hash } = await sendPayment({
+      client: this.client,
+      keypair: this._keypair,
+      address: this.address,
+      serverUrl: this.serverUrl,
+      destination,
+      asset,
+      amount,
+      memo,
+      opts,
+      toStellarResultError: (details) => this.toStellarResultError(details),
     });
-    if (!submitResponse.ok) {
-      const details = await submitResponse.text();
-      throw new Error(
-        `Fee-bump submission failed with status ${submitResponse.status}${details ? `: ${details}` : ""}`,
-      );
-    }
-
-    const submitResult: unknown = await submitResponse.json();
-    if (
-      typeof submitResult !== "object" ||
-      submitResult === null ||
-      !("hash" in submitResult) ||
-      typeof submitResult.hash !== "string" ||
-      submitResult.hash.length === 0
-    ) {
-      throw new Error("Fee-bump response did not contain a transaction hash");
-    }
 
     this.recordTransaction(asset, amount);
-    return { hash: submitResult.hash };
+    return { hash };
+  }
+
+  /**
+   * Checks whether the destination account has opted in to SEP-0029 by setting
+   * the `config.memo_required` data entry to `1`. Muxed (M...) destinations and
+   * accounts that do not exist yet never require a memo.
+   */
+  async checkMemoRequired(destination: string): Promise<boolean> {
+    if (destination.startsWith("M")) return false;
+
+    let account: { data_attr?: Record<string, string> };
+    try {
+      account = await this.client.horizon.loadAccount(destination);
+    } catch (error) {
+      if ((error as any)?.response?.status === 404) return false;
+      throw error;
+    }
+
+    // Horizon returns data entry values base64-encoded; "MQ==" is "1".
+    return account.data_attr?.["config.memo_required"] === "MQ==";
   }
 
   async buildPaymentTransaction(
     destination: string,
     asset: Asset,
     amount: string,
+    memo?: Memo | string,
   ): Promise<string> {
-    if (!this._keypair) throw new Error("Wallet not initialized");
+    if (!this._keypair) {
+      throw new SignerError("WALLET_NOT_INITIALIZED", "Wallet not initialized");
+    }
 
-    const account = await this.client.horizon.loadAccount(this.address);
-
-    const tx = new TransactionBuilder(account, {
-      fee: BASE_FEE,
-      networkPassphrase: this.client.networkPassphrase,
-    })
-      .addOperation(
-        Operation.payment({
-          destination,
-          asset,
-          amount,
-        }),
-      )
-      .setTimeout(180)
-      .build();
-
-    tx.sign(this._keypair);
-    return tx.toXDR();
+    return buildPaymentTransaction({
+      client: this.client,
+      keypair: this._keypair,
+      address: this.address,
+      destination,
+      asset,
+      amount,
+      memo,
+    });
   }
 
   async buildTransaction(operations: OperationSpec[]): Promise<string> {
-    if (!this._keypair) throw new Error("Wallet not initialized");
+    if (!this._keypair) {
+      throw new SignerError("WALLET_NOT_INITIALIZED", "Wallet not initialized");
+    }
     if (operations.length === 0) {
-      throw new Error("At least one operation is required");
+      throw new LumenError("NO_OPERATIONS", "At least one operation is required");
     }
 
     const account = await this.client.horizon.loadAccount(this.address);
@@ -304,7 +313,10 @@ export class Wallet {
         });
       default: {
         const exhaustive: never = spec;
-        throw new Error(`Unsupported operation type: ${(exhaustive as any).type}`);
+        throw new LumenError(
+          "UNSUPPORTED_OPERATION",
+          `Unsupported operation type: ${(exhaustive as any).type}`,
+        );
       }
     }
   }
@@ -314,20 +326,17 @@ export class Wallet {
    * Pass `limit = '0'` to remove the trustline.
    */
   async changeTrust(asset: Asset, limit?: string): Promise<{ hash: string }> {
-    if (!this._keypair) throw new Error("Wallet not initialized");
+    if (!this._keypair) {
+      throw new SignerError("WALLET_NOT_INITIALIZED", "Wallet not initialized");
+    }
 
-    const account = await this.client.horizon.loadAccount(this.address);
-    const builder = new TransactionBuilder(account, {
-      fee: BASE_FEE,
-      networkPassphrase: this.client.networkPassphrase,
+    return changeTrustline({
+      client: this.client,
+      keypair: this._keypair,
+      address: this.address,
+      asset,
+      limit,
     });
-
-    builder.addOperation(Operation.changeTrust({ asset, limit }));
-    const tx = builder.setTimeout(180).build();
-    tx.sign(this._keypair);
-
-    const result = await this.client.horizon.submitTransaction(tx as any);
-    return { hash: result.hash };
   }
 
   async simulateContract(
@@ -345,7 +354,9 @@ export class Wallet {
     args?: ScValInput[],
     fee?: string,
   ): Promise<string> {
-    if (!this._keypair) throw new Error("Wallet not initialized");
+    if (!this._keypair) {
+      throw new SignerError("WALLET_NOT_INITIALIZED", "Wallet not initialized");
+    }
 
     const contractClient = new ContractClient(this.client);
     const tx = await contractClient.buildTransaction({
@@ -364,7 +375,9 @@ export class Wallet {
     args?: ScValInput[],
     fee?: string,
   ): Promise<{ hash: string }> {
-    if (!this._keypair) throw new Error("Wallet not initialized");
+    if (!this._keypair) {
+      throw new SignerError("WALLET_NOT_INITIALIZED", "Wallet not initialized");
+    }
 
     const xdr = await this.buildContractInvocationTransaction(contractId, method, args, fee);
     const parsed = TransactionBuilder.fromXDR(xdr, this.client.networkPassphrase);
@@ -375,7 +388,10 @@ export class Wallet {
       return { hash: result.hash };
     }
 
-    throw new Error(`Contract invocation failed: ${result.hash}`);
+    throw new LumenError(
+      "CONTRACT_INVOCATION_FAILED",
+      `Contract invocation failed: ${result.hash}`,
+    );
   }
 
   /**
@@ -434,7 +450,8 @@ export class Wallet {
     );
     if (!validation.allowed) {
       this.recordPolicyViolation();
-      throw new Error(
+      throw new PolicyDeniedError(
+        "CROSS_CONTRACT_TARGET_REJECTED",
         `Cross-contract invocation rejected: unregistered targets ${validation.rejectedTargets.join(", ")}`,
       );
     }
@@ -484,12 +501,11 @@ export class Wallet {
    * submits the upgrade request.
    */
   async requestProxyUpgrade(request: ProxyUpgradeRequest): Promise<{ hash: string }> {
-    return this.invokeContract(
-      request.proxyContractId,
-      "propose_upgrade",
-      [{ type: "bytes", value: request.newWasmHash }],
-      request.fee,
-    );
+    return requestProxyUpgrade({
+      invoke: (contractId, method, args, fee) =>
+        this.invokeContract(contractId, method, args, fee),
+      request,
+    });
   }
 
   /**
@@ -497,7 +513,11 @@ export class Wallet {
    * resetting the dormancy timer.
    */
   async sendInheritanceHeartbeat(inheritanceContractId: string): Promise<{ hash: string }> {
-    return this.invokeContract(inheritanceContractId, "heartbeat");
+    return sendInheritanceHeartbeat({
+      invoke: (contractId, method, args, fee) =>
+        this.invokeContract(contractId, method, args, fee),
+      inheritanceContractId,
+    });
   }
 
   /**
@@ -505,22 +525,49 @@ export class Wallet {
    * (issue #225). The contract rejects the claim while the heartbeat is active.
    */
   async claimInheritance(inheritanceContractId: string): Promise<{ hash: string }> {
-    return this.invokeContract(inheritanceContractId, "claim");
+    return claimInheritance({
+      invoke: (contractId, method, args, fee) =>
+        this.invokeContract(contractId, method, args, fee),
+      inheritanceContractId,
+    });
   }
 
   /** Reads the current inheritance vault status (issue #225). */
   async getInheritanceStatus(inheritanceContractId: string): Promise<InheritanceStatus> {
-    const contractClient = new ContractClient(this.client);
-    const simulation = await contractClient.simulate(
-      { contractId: inheritanceContractId, method: "get_status" },
-      this.address,
-    );
+    return getInheritanceStatus({
+      client: this.client,
+      address: this.address,
+      inheritanceContractId,
+    });
+  }
 
-    const parsed = this.parseInheritanceStatus(simulation);
-    if (!parsed) {
-      throw new Error("Unable to read inheritance status from contract");
+  /**
+   * Converts a fee-bump error response body into a typed `StellarResultError`
+   * when it carries a result code, either as the server error envelope
+   * (`{ error, code, operationIndex, hint }`) or as raw Horizon result codes.
+   */
+  private toStellarResultError(details: string): StellarResultError | null {
+    let body: unknown;
+    try {
+      body = JSON.parse(details);
+    } catch {
+      return null;
     }
-    return parsed;
+    if (typeof body !== "object" || body === null) return null;
+
+    const envelope = body as Record<string, unknown>;
+    if (typeof envelope.code === "string" && typeof envelope.hint === "string") {
+      return new StellarResultError({
+        code: envelope.code,
+        operationIndex:
+          typeof envelope.operationIndex === "number" ? envelope.operationIndex : null,
+        message: typeof envelope.error === "string" ? envelope.error : envelope.code,
+        hint: envelope.hint,
+      });
+    }
+
+    const parsed = parseResultCodes(body);
+    return parsed ? new StellarResultError(parsed) : null;
   }
 
   private isTruthySimulationResult(simulation: ContractSimulationResult): boolean {
@@ -552,23 +599,6 @@ export class Wallet {
       allowed,
       usdValue: String(usdValue),
       limit: String(limit),
-    };
-  }
-
-  private parseInheritanceStatus(
-    simulation: ContractSimulationResult,
-  ): InheritanceStatus | null {
-    const result: unknown = (simulation as any)?.result;
-    if (typeof result !== "object" || result === null) return null;
-
-    const lastHeartbeat = (result as any).last_heartbeat ?? (result as any).lastHeartbeat;
-    const dormancyPeriod = (result as any).dormancy_period ?? (result as any).dormancyPeriod;
-
-    if (lastHeartbeat === undefined || dormancyPeriod === undefined) return null;
-
-    return {
-      lastHeartbeat: Number(lastHeartbeat),
-      dormancyPeriod: Number(dormancyPeriod),
     };
   }
 

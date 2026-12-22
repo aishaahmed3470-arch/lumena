@@ -3,13 +3,15 @@ services:
     build:
       context: ..
       dockerfile: packages/server/Dockerfile
+    env_file:
+      - .env.example
     environment:
       STELLAR_NETWORK: local
       HORIZON_URL: http://stellar:8000
       SOROBAN_RPC_URL: http://stellar:8000/rpc
       REDIS_SENTINEL_HOSTS: sentinel-1:26379,sentinel-2:26379,sentinel-3:26379
       REDIS_MASTER_NAME: mymaster
-      DATABASE_URL: postgres://lumen:lumen@postgres:5432/lumen
+      DATABASE_URL: postgres://${POSTGRES_USER:-lumen}:${POSTGRES_PASSWORD:-lumen_dev_only}@postgres:5432/${POSTGRES_DB:-lumen}
       OTEL_SERVICE_NAME: lumen-server
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
@@ -17,8 +19,19 @@ services:
       OTEL_TRACES_SAMPLER: parentbased_always_on
       PKCS11_LIBRARY_PATH: /usr/lib/softhsm/libsofthsm2.so
       PKCS11_SLOT_ID: "0"
-      PKCS11_PIN: "1234"
+      PKCS11_PIN: ${PKCS11_PIN:-dev-pin-change-me}
       PKCS11_KEY_LABEL: lumen-cosigner
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     ports:
       - "3000:3000"
     depends_on:
@@ -28,6 +41,26 @@ services:
         condition: service_started
       softhsm:
         condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    profiles: ["monitoring"]
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - lumen-server
+      - alertmanager
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    profiles: ["monitoring"]
+    volumes:
+      - ./prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - "${PAGERDUTY_ROUTING_KEY_FILE:-./prometheus/pagerduty-routing-key}:/etc/alertmanager/pagerduty-routing-key:ro"
+    ports:
+      - "9093:9093"
 
   stellar:
     image: stellar/quickstart:testing

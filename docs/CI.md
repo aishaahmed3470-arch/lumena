@@ -18,19 +18,68 @@ The CI workflow triggers on:
 4. **Cache Dependencies**: Uses GitHub cache action to cache pnpm store directory based on lockfile hash.
 5. **Install Dependencies**: Executes `pnpm install --frozen-lockfile` to ensure exact dependency resolution.
 6. **Linter**: Executes `pnpm lint` via ESLint across all workspace packages.
-7. **Environment reference check**: Ensures `docs/env-reference.md` lists every key in the server Zod environment schema.
-8. **Unused-code check**: Runs Knip using `knip.json`; `knip-baseline.json` records the initial baseline policy, with no suppressions.
-9. **Build Packages**: Compiles TypeScript across all workspace packages (`pnpm build`).
-10. **Unit Tests**: Runs Vitest test suites with coverage for the core, server, web SDK, and React packages.
-11. **Duration summary**: Reports elapsed CI time for each Node.js version.
+7. **Build Packages**: Compiles TypeScript across all workspace packages via Turborepo (`pnpm build`).
+8. **Unit Tests**: Runs Vitest test suites across all packages (`pnpm test`).
+9. **Build API Docs**: Generates the TypeDoc reference for all public exports (`pnpm docs`). The build fails if any exported symbol is missing documentation, so every public type, option, and function must have a JSDoc comment. The generated HTML is uploaded as a `typedoc` build artifact.
+10. **Validate Package Types**: Runs `publint` and `@arethetypeswrong/cli` against the published packages to catch broken `exports` maps, incorrect `types`/`main` fields, and module-resolution mismatches (ESM/CJS) before release.
 
-### Documentation (`.github/workflows/docs.yml`)
+### API Documentation (TypeDoc)
 
-Changes under `docs/**` build the Astro site, check local Markdown links, and upload the generated site as the `docs-site` artifact.
+The public API reference is generated from JSDoc comments using TypeDoc. The
+configuration lives in `typedoc.json` at the repository root and covers the
+public entry points of each package.
 
-### Knip baseline
+To build the docs locally:
 
-The initial baseline file is committed at `knip-baseline.json`. It intentionally contains no ignored findings: Knip reports unused code as CI failures instead of preserving existing unused files or dependencies.
+```
+pnpm docs
+```
+
+The output is written to `docs/api/` (git-ignored). CI runs the same command and
+fails on any TypeDoc warning, including undocumented exports.
+
+### Package Type Validation
+
+Two tools validate the published package metadata:
+
+- **publint** checks `package.json` fields (`exports`, `main`, `module`, `types`)
+  for correctness and consistency.
+- **arethetypeswrong** (`attw`) verifies that type declarations resolve correctly
+  under every supported module resolution mode.
+
+To run them locally:
+
+```
+pnpm --filter "@lumen/core" exec publint
+pnpm --filter "@lumen/core" exec attw --pack .
+```
+
+Replace `@lumen/core` with the package you are validating. CI runs both tools
+across all published packages and fails on any reported problem.
+
+### Schema Snapshots
+
+The generated OpenAPI spec (`packages/server/src/openapi.ts`) and the policy JSON
+schema (derived from `PolicyRequestSchema` in `packages/server/src/validation.ts`)
+are snapshotted in `packages/server/src/__tests__/__snapshots__/`. Any change to
+either schema fails the `schema-snapshots` test in CI until the snapshots are
+updated explicitly.
+
+To update the snapshots after an intentional schema change:
+
+1. Regenerate them:
+   ```
+   pnpm --filter "@lumen/server" exec vitest run src/__tests__/schema-snapshots.test.ts -u
+   ```
+2. Review the snapshot diff for breaking changes (removed paths, fields, enum
+   values or newly required properties).
+3. Add a changeset describing the change, using a `major` bump for breaking changes:
+   ```
+   pnpm changeset
+   ```
+4. Commit the updated snapshots together with the changeset.
+
+On pull requests, CI fails if the snapshots change without a new `.changeset/*.md` file.
 
 ### Contracts (`.github/workflows/contracts.yml`)
 

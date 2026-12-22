@@ -12,6 +12,7 @@ import {
 } from "@stellar/stellar-sdk";
 import type { StellarClient } from "@lumen/core";
 import { FeeSponsorService } from "../fee-sponsor/service.js";
+import { SequenceAllocator } from "../fee-sponsor/sequence-allocator.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -216,6 +217,52 @@ describe("FeeSponsorService.wrapFeeBump()", () => {
     expect(feeBump.signatures).toHaveLength(1);
   });
 
+  it("rejects a fee-bump whose fee exceeds maxFeeStroops and increments the over-cap metric", async () => {
+    const onOverCapFee = vi.fn();
+    const service = new FeeSponsorService({
+      client: makeMockClient(),
+      signer,
+      baseFee: "1000000",
+      maxFeeStroops: "1000000",
+      onOverCapFee,
+    });
+
+    const innerXdr = buildSignedInnerTxXdr(
+      Keypair.random(),
+      Keypair.random().publicKey(),
+    );
+
+    await expect(service.wrapFeeBump(innerXdr)).rejects.toThrow(
+      /exceeds maximum/i,
+    );
+    expect(onOverCapFee).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows a fee-bump at or below maxFeeStroops", async () => {
+    const onOverCapFee = vi.fn();
+    const service = new FeeSponsorService({
+      client: makeMockClient(),
+      signer,
+      baseFee: "1000000",
+      maxFeeStroops: "2000000",
+      onOverCapFee,
+    });
+
+    const innerXdr = buildSignedInnerTxXdr(
+      Keypair.random(),
+      Keypair.random().publicKey(),
+    );
+
+    const feeBumpXdr = await service.wrapFeeBump(innerXdr);
+    const feeBump = TransactionBuilder.fromXDR(
+      feeBumpXdr,
+      Networks.STANDALONE,
+    ) as FeeBumpTransaction;
+
+    expect(Number(feeBump.fee)).toBeLessThanOrEqual(2000000);
+    expect(onOverCapFee).not.toHaveBeenCalled();
+  });
+
   it("throws when the input XDR is already a fee-bump transaction", async () => {
     const service = new FeeSponsorService({ client: makeMockClient(), signer });
 
@@ -397,5 +444,845 @@ describe("FeeSponsorService.publicKey", () => {
     const service = new FeeSponsorService({ client: makeMockClient(), signer });
     expect(service.publicKey).toBe(feePayerKeypair.publicKey());
     expect(signer.publicKey).toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Multi-sponsor selection (issue #504)
+// ---------------------------------------------------------------------------
+
+/**
+ * Build a signer stub backed by a real keypair so that fee-bump envelopes
+ * produced by the service can be parsed and inspected.
+ */
+function makeSigner(keypair: Keypair) {
+  return {
+    publicKey: vi.fn(() => keypair.publicKey()),
+    sign: vi.fn(async (hash: Buffer) => keypair.sign(hash)),
+  };
+}
+
+describe("FeeSponsorService multi-sponsor selection (issue #504)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("respects configured weights over many draws", async () => {
+    const heavy = Keypair.random();
+    const light = Keypair.random();
+
+    const service = new FeeSponsorService({
+      client: makeMockClient(),
+      signers: [
+        { signer: makeSigner(heavy), weight: 3 },
+        { signer: makeSigner(light), weight: 1 },
+      ],
+    });
+
+    const DRAWS = 4000;
+    const counts = new Map<string, number>([
+      [heavy.publicKey(), 0],
+      [light.publicKey(), 0],
+    ]);
+
+    for (let i = 0; i < DRAWS; i++) {
+      const innerXdr = buildSignedInnerTxXdr(
+        Keypair.random(),
+        Keypair.random().publicKey(),
+      );
+      const feeBumpXdr = await service.wrapFeeBump(innerXdr);
+      const feeBump = TransactionBuilder.fromXDR(
+        feeBumpXdr,
+        Networks.STANDALONE,
+      ) as FeeBumpTransaction;
+      counts.set(feeBump.feeSource, (counts.get(feeBump.feeSource) ?? 0) + 1);
+    }
+
+    const heavyShare = (counts.get(heavy.publicKey()) ?? 0) / DRAWS;
+    // Expected share is 3/4 = 0.75; allow generous statistical slack.
+    expect(heavyShare).toBeGreaterThan(0.65);
+    expect(heavyShare).toBeLessThan(0.85);
+    expect(counts.get(light.publicKey())).toBeGreaterThan(0);
+  });
+
+  it("never selects accounts flagged as draining", async () => {
+    const active = Keypair.random();
+    const draining = Keypair.random();
+
+    const service = new FeeSponsorService({
+      client: makeMockClient(),
+      signers: [
+        { signer: makeSigner(active), weight: 1 },
+        { signer: makeSigner(draining), weight: 100, draining: true },
+      ],
+    });
+
+    for (let i = 0; i < 50; i++) {
+      const innerXdr = buildSignedInnerTxXdr(
+        Keypair.random(),
+        Keypair.random().publicKey(),
+      );
+      const feeBumpXdr = await service.wrapFeeBump(innerXdr);
+      const feeBump = TransactionBuilder.fromXDR(
+        feeBumpXdr,
+        Networks.STANDALONE,
+      ) as FeeBumpTransaction;
+      expect(feeBump.feeSource).toBe(active.publicKey());
+    }
+  });
+
+  it("falls back to the single signer when no signers list is provided", async () => {
+    const signer = makeSigner(feePayerKeypair);
+    const service = new FeeSponsorService({ client: makeMockClient(), signer });
+
+    const innerXdr = buildSignedInnerTxXdr(
+      Keypair.random(),
+      Keypair.random().publicKey(),
+    );
+    const feeBumpXdr = await service.wrapFeeBump(innerXdr);
+    const feeBump = TransactionBuilder.fromXDR(
+      feeBumpXdr,
+      Networks.STANDALONE,
+    ) as FeeBumpTransaction;
+
+    expect(feeBump.feeSource).toBe(feePayerKeypair.publicKey());
+    expect(signer.sign).toHaveBeenCalledTimes(1);
+  });
+
+  it("drain mode: after marking an account draining, new fee-bumps use only non-draining accounts", async () => {
+    const retiring = Keypair.random();
+    const replacement = Keypair.random();
+
+    const service = new FeeSponsorService({
+      client: makeMockClient(),
+      signers: [
+        { signer: makeSigner(retiring), weight: 1 },
+        { signer: makeSigner(replacement), weight: 1 },
+      ],
+    });
+
+    // Before draining, both accounts are eligible.
+    const seen = new Set<string>();
+    for (let i = 0; i < 200; i++) {
+      const innerXdr = buildSignedInnerTxXdr(
+        Keypair.random(),
+        Keypair.random().publicKey(),
+      );
+      const feeBumpXdr = await service.wrapFeeBump(innerXdr);
+      const feeBump = TransactionBuilder.fromXDR(
+        feeBumpXdr,
+        Networks.STANDALONE,
+      ) as FeeBumpTransaction;
+      seen.add(feeBump.feeSource);
+    }
+    expect(seen.has(retiring.publicKey())).toBe(true);
+    expect(seen.has(replacement.publicKey())).toBe(true);
+
+    // Enter drain mode for the retiring account.
+    service.markDraining(retiring.publicKey());
+
+    for (let i = 0; i < 50; i++) {
+      const innerXdr = buildSignedInnerTxXdr(
+        Keypair.random(),
+        Keypair.random().publicKey(),
+      );
+      const feeBumpXdr = await service.wrapFeeBump(innerXdr);
+      const feeBump = TransactionBuilder.fromXDR(
+        feeBumpXdr,
+        Networks.STANDALONE,
+      ) as FeeBumpTransaction;
+      expect(feeBump.feeSource).toBe(replacement.publicKey());
+    }
+  });
+
+  it("drain mode: throws when every sponsor is draining", async () => {
+    const only = Keypair.random();
+    const service = new FeeSponsorService({
+      client: makeMockClient(),
+      signers: [{ signer: makeSigner(only), weight: 1 }],
+    });
+
+    service.markDraining(only.publicKey());
+
+    const innerXdr = buildSignedInnerTxXdr(
+      Keypair.random(),
+      Keypair.random().publicKey(),
+    );
+
+    await expect(service.wrapFeeBump(innerXdr)).rejects.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Concurrency: distributed sequence number reservation
+// ---------------------------------------------------------------------------
+
+/**
+ * In-memory fake of the Redis primitives used by SequenceAllocator.  It
+ * emulates atomic INCR and SET NX PX semantics closely enough to exercise the
+ * allocator's reservation / rollback logic under concurrency.
+ */
+function makeFakeRedis() {
+  const store = new Map<string, string>();
+  const expiries = new Map<string, number>();
+
+  return {
+    async incr(key: string): Promise<number> {
+      const next = Number(store.get(key) ?? "0") + 1;
+      store.set(key, String(next));
+      return next;
+    },
+    async set(
+      key: string,
+      value: string,
+      opts?: { NX?: boolean; PX?: number },
+    ): Promise<"OK" | null> {
+      if (opts?.NX && store.has(key)) return null;
+      store.set(key, value);
+      if (opts?.PX) expiries.set(key, Date.now() + opts.PX);
+      return "OK";
+    },
+    async get(key: string): Promise<string | null> {
+      const exp = expiries.get(key);
+      if (exp !== undefined && exp <= Date.now()) {
+        store.delete(key);
+        expiries.delete(key);
+        return null;
+      }
+      return store.get(key) ?? null;
+    },
+    async del(key: string): Promise<number> {
+      const had = store.delete(key);
+      expiries.delete(key);
+      return had ? 1 : 0;
+    },
+    async eval(_script: string, _numKeys: number, ...args: string[]) {
+      // Minimal support for the allocator's compare-and-delete rollback:
+      //   if redis.call('GET', KEYS[1]) == ARGV[1] then DEL KEYS[1] end
+      const key = args[0];
+      const expected = args[1];
+      if (store.get(key) === expected) {
+        store.delete(key);
+        expiries.delete(key);
+        return 1;
+      }
+      return 0;
+    },
+  };
+}
+
+describe("FeeSponsorService concurrency (issue #233)", () => {
+  const CONCURRENCY = 50;
+
+  const signer = {
+    publicKey: vi.fn(() => feePayerKeypair.publicKey()),
+    sign: vi.fn(async (hash: Buffer) => feePayerKeypair.sign(hash)),
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("submits 50 concurrent fee-bumps without a single txBAD_SEQ conflict", async () => {
+    const redis = makeFakeRedis();
+    const baseAllocator = new SequenceAllocator({
+      redis: redis as any,
+      key: `seq:${feePayerKeypair.publicKey()}`,
+      startSequence: "100",
+      reservationTtlMs: 5_000,
+    });
+
+    // Record every sequence number handed out by the allocator so the test can
+    // assert that concurrent submissions never share one.
+    const reservedSequences: string[] = [];
+    const allocator = {
+      reserve: async (account?: string) => {
+        const reservation = await baseAllocator.reserve(account);
+        reservedSequences.push(reservation.sequence);
+        return reservation;
+      },
+      release: (token: string) => baseAllocator.release(token),
+      commit: (token: string) => baseAllocator.commit(token),
+      rollback: (account: string, sequence: string) =>
+        baseAllocator.rollback(account, sequence),
+      pendingReservations: () => baseAllocator.pendingReservations(),
+      rollbackExpired: () => baseAllocator.rollbackExpired(),
+    };
+
+    // Horizon mock: a fee-bump envelope carries no fee-source sequence number
+    // (see CAP-0015 — replay protection relies on the inner transaction), so a
+    // replayed inner transaction is what produces txBAD_SEQ.
+    const consumed = new Set<string>();
+    const mockSubmit = vi.fn(async (tx: unknown) => {
+      const feeBump = tx as FeeBumpTransaction;
+      const innerHash = feeBump.innerTransaction.hash().toString("hex");
+      if (consumed.has(innerHash)) {
+        const err: any = new Error("txBAD_SEQ");
+        err.response = { data: { extras: { result_codes: { transaction: "txBAD_SEQ" } } } };
+        throw err;
+      }
+      consumed.add(innerHash);
+      return { successful: true, hash: innerHash };
+    });
+
+    const service = new FeeSponsorService({
+      client: makeMockClient(mockSubmit),
+      signer,
+      sequenceAllocator: allocator as never,
+    });
+
+    const innerXdrs = Array.from({ length: CONCURRENCY }, () =>
+      buildSignedInnerTxXdr(Keypair.random(), Keypair.random().publicKey()),
+    );
+
+    const results = await Promise.all(
+      innerXdrs.map((xdr) => service.submit(xdr)),
+    );
+
+    expect(results).toHaveLength(CONCURRENCY);
+    expect(mockSubmit).toHaveBeenCalledTimes(CONCURRENCY);
+    // Every submission reserved a distinct sequence number.
+    expect(new Set(reservedSequences).size).toBe(CONCURRENCY);
+    // No reservation leaked.
+    expect(await allocator.pendingReservations()).toBe(0);
+  });
+
+  it("retries with exponential backoff when Horizon reports txBAD_SEQ", async () => {
+    const redis = makeFakeRedis();
+    const allocator = new SequenceAllocator({
+      redis: redis as any,
+      key: `seq:${feePayerKeypair.publicKey()}`,
+      startSequence: "100",
+      reservationTtlMs: 5_000,
+    });
+
+    let attempts = 0;
+    const mockSubmit = vi.fn(async () => {
+      attempts += 1;
+      if (attempts <= 2) {
+        const err: any = new Error("txBAD_SEQ");
+        err.response = { data: { extras: { result_codes: { transaction: "txBAD_SEQ" } } } };
+        throw err;
+      }
+      return { successful: true, hash: "b".repeat(64) };
+    });
+
+    const service = new FeeSponsorService({
+      client: makeMockClient(mockSubmit),
+      signer,
+      sequenceAllocator: allocator,
+      maxRetries: 5,
+      baseRetryDelayMs: 1,
+    });
+
+    const innerXdr = buildSignedInnerTxXdr(
+      Keypair.random(),
+      Keypair.random().publicKey(),
+    );
+
+    const result = await service.submit(innerXdr);
+    expect(result.hash).toBe("b".repeat(64));
+    expect(attempts).toBe(3);
+  });
+
+  it("re-reserves a sequence, rebuilds the fee-bump envelope and retries exactly once on tx_bad_seq", async () => {
+    const redis = makeFakeRedis();
+    const baseAllocator = new SequenceAllocator({
+      redis: redis as any,
+      key: `seq:${feePayerKeypair.publicKey()}`,
+      startSequence: "100",
+      reservationTtlMs: 5_000,
+    });
+
+    const reserveSpy = vi.spyOn(baseAllocator, "reserve");
+    const releaseSpy = vi.spyOn(baseAllocator, "release");
+
+    const mockSubmit = vi
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(new Error("tx_bad_seq"), {
+          response: {
+            data: { extras: { result_codes: { transaction: "tx_bad_seq" } } },
+          },
+        }),
+      )
+      .mockResolvedValueOnce({ successful: true, hash: "c".repeat(64) });
+
+    const mockIncrement = vi.fn();
+    const service = new FeeSponsorService({
+      client: makeMockClient(mockSubmit),
+      signer,
+      sequenceAllocator: baseAllocator,
+      metrics: { increment: mockIncrement } as any,
+    });
+
+    const innerXdr = buildSignedInnerTxXdr(
+      Keypair.random(),
+      Keypair.random().publicKey(),
+    );
+
+    const result = await service.submit(innerXdr);
+
+    expect(result.hash).toBe("c".repeat(64));
+    // Exactly one retry: two submissions in total.
+    expect(mockSubmit).toHaveBeenCalledTimes(2);
+    // A fresh sequence was reserved from the allocator for the retry.
+    expect(reserveSpy).toHaveBeenCalledTimes(2);
+    // The stale reservation was released before re-reserving.
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+    // The retried envelope is a distinct, rebuilt fee-bump transaction.
+    const firstTx = mockSubmit.mock.calls[0][0] as FeeBumpTransaction;
+    const secondTx = mockSubmit.mock.calls[1][0] as FeeBumpTransaction;
+    expect(firstTx).toBeInstanceOf(FeeBumpTransaction);
+    expect(secondTx).toBeInstanceOf(FeeBumpTransaction);
+    expect(secondTx).not.toBe(firstTx);
+    expect(secondTx.toXDR()).not.toBe(firstTx.toXDR());
+    // Resequence metric was incremented once.
+    expect(mockIncrement).toHaveBeenCalledWith("fee_sponsor.resequence");
+    // No reservation leaked.
+    expect(await baseAllocator.pendingReservations()).toBe(0);
+  });
+
+  it("surfaces a second consecutive tx_bad_seq as an error instead of retrying again", async () => {
+    const redis = makeFakeRedis();
+    const baseAllocator = new SequenceAllocator({
+      redis: redis as any,
+      key: `seq:${feePayerKeypair.publicKey()}`,
+      startSequence: "100",
+      reservationTtlMs: 5_000,
+    });
+
+    const reserveSpy = vi.spyOn(baseAllocator, "reserve");
+
+    const badSeqError = () =>
+      Object.assign(new Error("tx_bad_seq"), {
+        response: {
+          data: { extras: { result_codes: { transaction: "tx_bad_seq" } } },
+        },
+      });
+
+    const mockSubmit = vi
+      .fn()
+      .mockRejectedValueOnce(badSeqError())
+      .mockRejectedValueOnce(badSeqError());
+
+    const mockIncrement = vi.fn();
+    const service = new FeeSponsorService({
+      client: makeMockClient(mockSubmit),
+      signer,
+      sequenceAllocator: baseAllocator,
+      metrics: { increment: mockIncrement } as any,
+    });
+
+    const innerXdr = buildSignedInnerTxXdr(
+      Keypair.random(),
+      Keypair.random().publicKey(),
+    );
+
+    await expect(service.submit(innerXdr)).rejects.toThrow(/tx_bad_seq/);
+
+    // Retry is limited to one: the second failure is surfaced, not retried.
+    expect(mockSubmit).toHaveBeenCalledTimes(2);
+    expect(reserveSpy).toHaveBeenCalledTimes(2);
+    // The resequence metric still reflects the single resequence attempt.
+    expect(mockIncrement).toHaveBeenCalledTimes(1);
+    expect(mockIncrement).toHaveBeenCalledWith("fee_sponsor.resequence");
+    // No reservation leaked.
+    expect(await baseAllocator.pendingReservations()).toBe(0);
+  });
+
+  it("rolls back the reservation when a submission times out", async () => {
+    const redis = makeFakeRedis();
+    const allocator = new SequenceAllocator({
+      redis: redis as any,
+      key: `seq:${feePayerKeypair.publicKey()}`,
+      startSequence: "100",
+      reservationTtlMs: 20,
+    });
+
+    const reservation = await allocator.reserve();
+    expect(await allocator.pendingReservations()).toBe(1);
+
+    // Simulate the reservation timing out (holder crashed / hung).
+    await new Promise((r) => setTimeout(r, 40));
+    await allocator.rollbackExpired();
+
+    expect(await allocator.pendingReservations()).toBe(0);
+    // A subsequent reservation reuses the rolled-back sequence number.
+    const next = await allocator.reserve();
+    expect(next.sequence).toBe(reservation.sequence);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reconciliation against internal sponsorship records (issue #657)
+// ---------------------------------------------------------------------------
+
+describe("FeeSponsorService reconciliation (issue #657)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const sponsor = Keypair.random();
+
+  function makeService(overrides: Record<string, unknown> = {}) {
+    return new FeeSponsorService({
+      client: makeMockClient(),
+      signer: makeSigner(sponsor),
+      ...overrides,
+    } as any);
+  }
+
+  it("reports a matched record when balances agree within tolerance", async () => {
+    const service = makeService();
+    const result = await (service as any).reconcileBalances({
+      account: sponsor.publicKey(),
+      onChainBalanceStroops: "1000000",
+      internalBalanceStroops: "1000000",
+      toleranceStroops: "0",
+    });
+
+    expect(result.status).toBe("matched");
+    expect(result.differenceStroops).toBe("0");
+  });
+
+  it("reports a mismatch when the difference exceeds tolerance", async () => {
+    const service = makeService();
+    const result = await (service as any).reconcileBalances({
+      account: sponsor.publicKey(),
+      onChainBalanceStroops: "1000000",
+      internalBalanceStroops: "900000",
+      toleranceStroops: "1000",
+    });
+
+    expect(result.status).toBe("mismatched");
+    expect(result.differenceStroops).toBe("100000");
+  });
+
+  it("treats a difference exactly equal to tolerance as matched (boundary)", async () => {
+    const service = makeService();
+    const result = await (service as any).reconcileBalances({
+      account: sponsor.publicKey(),
+      onChainBalanceStroops: "1000000",
+      internalBalanceStroops: "999000",
+      toleranceStroops: "1000",
+    });
+
+    expect(result.status).toBe("matched");
+    expect(result.differenceStroops).toBe("1000");
+  });
+
+  it("treats a difference one stroop above tolerance as mismatched (boundary)", async () => {
+    const service = makeService();
+    const result = await (service as any).reconcileBalances({
+      account: sponsor.publicKey(),
+      onChainBalanceStroops: "1000000",
+      internalBalanceStroops: "998999",
+      toleranceStroops: "1000",
+    });
+
+    expect(result.status).toBe("mismatched");
+    expect(result.differenceStroops).toBe("1001");
+  });
+
+  it("rejects invalid input (non-numeric or negative balances)", async () => {
+    const service = makeService();
+    await expect(
+      (service as any).reconcileBalances({
+        account: sponsor.publicKey(),
+        onChainBalanceStroops: "not-a-number",
+        internalBalanceStroops: "1000",
+        toleranceStroops: "0",
+      }),
+    ).rejects.toThrow();
+    await expect(
+      (service as any).reconcileBalances({
+        account: sponsor.publicKey(),
+        onChainBalanceStroops: "-1",
+        internalBalanceStroops: "1000",
+        toleranceStroops: "0",
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("propagates failures when the balance source is unreachable", async () => {
+    const service = makeService({
+      balanceSource: {
+        getBalance: vi.fn().mockRejectedValue(new Error("horizon down")),
+      },
+    });
+    await expect(
+      (service as any).reconcileBalances({
+        account: sponsor.publicKey(),
+        internalBalanceStroops: "1000",
+        toleranceStroops: "0",
+      }),
+    ).rejects.toThrow("horizon down");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Top-up idempotency and duplicate transfer detection (issue #658)
+// ---------------------------------------------------------------------------
+
+describe("FeeSponsorService top-up idempotency (issue #658)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const sponsor = Keypair.random();
+
+  function makeService(overrides: Record<string, unknown> = {}) {
+    return new FeeSponsorService({
+      client: makeMockClient(),
+      signer: makeSigner(sponsor),
+      ...overrides,
+    } as any);
+  }
+
+  it("returns the original result for a replayed idempotency key", async () => {
+    const service = makeService();
+    const first = await (service as any).recordTopUp({
+      idempotencyKey: "topup-1",
+      account: sponsor.publicKey(),
+      amountStroops: "5000",
+      transferHash: "a".repeat(64),
+    });
+    const second = await (service as any).recordTopUp({
+      idempotencyKey: "topup-1",
+      account: sponsor.publicKey(),
+      amountStroops: "5000",
+      transferHash: "a".repeat(64),
+    });
+
+    expect(second.duplicate).toBe(true);
+    expect(second.id).toBe(first.id);
+  });
+
+  it("detects a duplicate transfer hash even with a new idempotency key", async () => {
+    const service = makeService();
+    await (service as any).recordTopUp({
+      idempotencyKey: "topup-1",
+      account: sponsor.publicKey(),
+      amountStroops: "5000",
+      transferHash: "b".repeat(64),
+    });
+
+    await expect(
+      (service as any).recordTopUp({
+        idempotencyKey: "topup-2",
+        account: sponsor.publicKey(),
+        amountStroops: "5000",
+        transferHash: "b".repeat(64),
+      }),
+    ).rejects.toThrow(/duplicate/i);
+  });
+
+  it("rejects invalid top-up input", async () => {
+    const service = makeService();
+    await expect(
+      (service as any).recordTopUp({
+        idempotencyKey: "",
+        account: sponsor.publicKey(),
+        amountStroops: "5000",
+        transferHash: "c".repeat(64),
+      }),
+    ).rejects.toThrow();
+    await expect(
+      (service as any).recordTopUp({
+        idempotencyKey: "topup-3",
+        account: sponsor.publicKey(),
+        amountStroops: "0",
+        transferHash: "c".repeat(64),
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("propagates persistence failures", async () => {
+    const service = makeService({
+      topUpStore: {
+        get: vi.fn().mockRejectedValue(new Error("store unavailable")),
+        put: vi.fn(),
+      },
+    });
+    await expect(
+      (service as any).recordTopUp({
+        idempotencyKey: "topup-4",
+        account: sponsor.publicKey(),
+        amountStroops: "5000",
+        transferHash: "d".repeat(64),
+      }),
+    ).rejects.toThrow("store unavailable");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Multiple sponsor accounts by network and workload (issue #659)
+// ---------------------------------------------------------------------------
+
+describe("FeeSponsorService multi-account selection (issue #659)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("selects the configured account for a network and workload", () => {
+    const testnet = Keypair.random();
+    const mainnet = Keypair.random();
+
+    const service = new FeeSponsorService({
+      client: makeMockClient(),
+      signers: [
+        {
+          signer: makeSigner(testnet),
+          weight: 1,
+          network: Networks.TESTNET,
+          workload: "payments",
+        },
+        {
+          signer: makeSigner(mainnet),
+          weight: 1,
+          network: Networks.PUBLIC,
+          workload: "payments",
+        },
+      ],
+    } as any);
+
+    const selected = (service as any).selectSigner({
+      network: Networks.TESTNET,
+      workload: "payments",
+    });
+    expect(selected.publicKey()).toBe(testnet.publicKey());
+  });
+
+  it("falls back to the default account when no network/workload match exists", () => {
+    const fallback = Keypair.random();
+    const service = new FeeSponsorService({
+      client: makeMockClient(),
+      signer: makeSigner(fallback),
+      signers: [
+        {
+          signer: makeSigner(Keypair.random()),
+          weight: 1,
+          network: Networks.TESTNET,
+          workload: "payments",
+        },
+      ],
+    } as any);
+
+    const selected = (service as any).selectSigner({
+      network: Networks.PUBLIC,
+      workload: "unknown",
+    });
+    expect(selected.publicKey()).toBe(fallback.publicKey());
+  });
+
+  it("rejects invalid selection configuration", () => {
+    expect(
+      () =>
+        new FeeSponsorService({
+          client: makeMockClient(),
+          signers: [
+            {
+              signer: makeSigner(Keypair.random()),
+              weight: -1,
+              network: Networks.TESTNET,
+            },
+          ],
+        } as any),
+    ).toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Withdrawal approval thresholds and audit records (issue #660)
+// ---------------------------------------------------------------------------
+
+describe("FeeSponsorService withdrawal approvals (issue #660)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const sponsor = Keypair.random();
+
+  function makeService(overrides: Record<string, unknown> = {}) {
+    return new FeeSponsorService({
+      client: makeMockClient(),
+      signer: makeSigner(sponsor),
+      withdrawalThresholdStroops: "1000000",
+      ...overrides,
+    } as any);
+  }
+
+  it("auto-approves withdrawals below the threshold", async () => {
+    const service = makeService();
+    const result = await (service as any).requestWithdrawal({
+      account: sponsor.publicKey(),
+      amountStroops: "999999",
+      destination: Keypair.random().publicKey(),
+    });
+
+    expect(result.status).toBe("approved");
+  });
+
+  it("requires approval at the threshold boundary", async () => {
+    const service = makeService();
+    const result = await (service as any).requestWithdrawal({
+      account: sponsor.publicKey(),
+      amountStroops: "1000000",
+      destination: Keypair.random().publicKey(),
+    });
+
+    expect(result.status).toBe("pending_approval");
+  });
+
+  it("rejects invalid withdrawal input", async () => {
+    const service = makeService();
+    await expect(
+      (service as any).requestWithdrawal({
+        account: sponsor.publicKey(),
+        amountStroops: "-5",
+        destination: Keypair.random().publicKey(),
+      }),
+    ).rejects.toThrow();
+    await expect(
+      (service as any).requestWithdrawal({
+        account: sponsor.publicKey(),
+        amountStroops: "100",
+        destination: "",
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("writes an audit record for each withdrawal request", async () => {
+    const auditStore = { append: vi.fn().mockResolvedValue(undefined) };
+    const service = makeService({ auditStore });
+
+    await (service as any).requestWithdrawal({
+      account: sponsor.publicKey(),
+      amountStroops: "500",
+      destination: Keypair.random().publicKey(),
+    });
+
+    expect(auditStore.append).toHaveBeenCalledTimes(1);
+    const record = auditStore.append.mock.calls[0][0];
+    expect(record).toMatchObject({
+      account: sponsor.publicKey(),
+      amountStroops: "500",
+    });
+  });
+
+  it("fails the request when audit persistence fails", async () => {
+    const auditStore = {
+      append: vi.fn().mockRejectedValue(new Error("audit write failed")),
+    };
+    const service = makeService({ auditStore });
+
+    await expect(
+      (service as any).requestWithdrawal({
+        account: sponsor.publicKey(),
+        amountStroops: "500",
+        destination: Keypair.random().publicKey(),
+      }),
+    ).rejects.toThrow("audit write failed");
   });
 });

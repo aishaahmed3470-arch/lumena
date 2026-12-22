@@ -8,7 +8,122 @@ import type {
   WebhookDeliveryResult,
   WebhookDeliveryLogEntry,
 } from "@lumen/types";
+import { WEBHOOK_PAYLOAD_SCHEMA_VERSION } from "@lumen/types";
 import { logger } from "../logger.js";
+import {
+  assertSafeWebhookUrl,
+  safeWebhookFetch,
+  type DnsResolver,
+  type WebhookUrlGuardOpts,
+} from "./ssrf.js";
+
+/**
+ * Retry schedule for the persistent (BullMQ) delivery pipeline.
+ * Each entry is the delay (in milliseconds) applied *before* the next attempt.
+ * Attempt 1 happens immediately; the delays below govern attempts 2..6.
+ */
+export const WEBHOOK_RETRY_DELAYS_MS: readonly number[] = [
+  60_000, // 1 minute
+  5 * 60_000, // 5 minutes
+  15 * 60_000, // 15 minutes
+  60 * 60_000, // 1 hour
+  6 * 60 * 60_000, // 6 hours
+];
+
+/**
+ * Header carrying the primary (current) webhook signature.
+ * During a secret rotation overlap window a second header,
+ * {@link WEBHOOK_SIGNATURE_PREVIOUS_HEADER}, carries the signature produced
+ * with the previous secret so receivers can verify with either one.
+ */
+export const WEBHOOK_SIGNATURE_HEADER = "x-lumen-signature";
+export const WEBHOOK_SIGNATURE_PREVIOUS_HEADER = "x-lumen-signature-previous";
+
+/** Default overlap window (ms) during which both secrets sign deliveries. */
+export const WEBHOOK_SECRET_OVERLAP_MS = 24 * 60 * 60_000;
+
+/** Computes the hex HMAC-SHA256 signature of `body` with `secret`. */
+export function signWebhookPayload(secret: string, body: string): string {
+  return createHmac("sha256", secret).update(body).digest("hex");
+}
+
+/**
+ * Verifies a webhook delivery against one or more candidate secrets.
+ * Returns true when any candidate secret matches `signature`.
+ */
+export function verifyWebhookSignature(
+  body: string,
+  signature: string,
+  secrets: readonly string[],
+): boolean {
+  const provided = Buffer.from(signature, "utf8");
+  let valid = false;
+  for (const secret of secrets) {
+    const expected = Buffer.from(signWebhookPayload(secret, body), "utf8");
+    if (expected.length === provided.length && timingSafeEqual(expected, provided)) {
+      valid = true;
+    }
+  }
+  return valid;
+}
+
+export const WEBHOOK_QUEUE_NAME = "lumen-webhook-deliveries";
+export const WEBHOOK_DLQ_NAME = "lumen-webhook-dead-letter";
+
+/**
+ * Minimal structural interfaces for the BullMQ primitives we depend on.
+ * Declaring them locally keeps the dispatcher decoupled from a hard
+ * `bullmq` import while remaining fully compatible with real instances.
+ */
+export interface WebhookQueueJobData {
+  deliveryId: string;
+  webhookId: string;
+  url: string;
+  secret: string;
+  event: WebhookEventType;
+  payload: WebhookPayload<unknown>;
+  attempt: number;
+  lastError?: string;
+  lastStatusCode?: number;
+}
+
+export interface WebhookQueueLike {
+  add(
+    name: string,
+    data: WebhookQueueJobData,
+    opts?: Record<string, unknown>,
+  ): Promise<{ id?: string | null }>;
+}
+
+export interface WebhookQueueEventsLike {
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+export interface WebhookWorkerLike {
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  close?(): Promise<void>;
+}
+
+export interface WebhookRedisLike {
+  /** Marker only — any object accepted by BullMQ's connection option works. */
+  readonly __lumenRedis?: never;
+}
+
+export interface WebhookDeliveryRecord {
+  deliveryId: string;
+  webhookId: string;
+  url: string;
+  event: WebhookEventType;
+  attempt: number;
+  success: boolean;
+  statusCode?: number;
+  error?: string;
+  timestamp: string;
+  deliveredAt: string;
+  data: unknown;
+  /** True once the delivery has been routed to the dead-letter queue. */
+  deadLettered?: boolean;
+}
 
 export function verifyWebhookSignature(
   payload: string,
@@ -35,6 +150,58 @@ export interface WebhookDispatcherOpts {
   initialDelayMs?: number;
   backoffFactor?: number;
   deliveryLogPath?: string;
+  /**
+   * Optional BullMQ connection. When provided (together with `queue`), the
+   * dispatcher uses the persistent retry pipeline instead of the in-memory
+   * retry loop. When omitted, the legacy in-memory/file-log behaviour is used.
+   */
+  redis?: WebhookRedisLike;
+  /** Optional BullMQ queue used to enqueue delivery attempts. */
+  queue?: WebhookQueueLike;
+  /** Optional BullMQ queue used to persist permanently failed deliveries. */
+  deadLetterQueue?: WebhookQueueLike;
+  /** Override the retry schedule (primarily for tests). */
+  retryDelaysMs?: readonly number[];
+  /** Maximum number of delivery log entries to retain. Defaults to 500. */
+  maxDeliveryLogSize?: number;
+  /**
+   * Optional dead-letter repository used to list and replay permanently
+   * failed deliveries. When omitted, DLQ inspection falls back to the
+   * delivery log (entries marked `deadLettered`).
+   */
+  deadLetterRepository?: WebhookDeadLetterRepository;
+  /**
+   * SSRF guard options for webhook destination URLs. `allowInsecureHttp` and
+   * `allowPrivateNetworks` are development-only escape hatches.
+   */
+  ssrf?: WebhookUrlGuardOpts;
+}
+
+/**
+ * A single dead-lettered webhook delivery as exposed to operators.
+ */
+export interface WebhookDeadLetterRecord {
+  id: string;
+  deliveryId: string;
+  webhookId: string;
+  url: string;
+  event: WebhookEventType;
+  attempt: number;
+  error?: string;
+  statusCode?: number;
+  timestamp: string;
+  deadLetteredAt: string;
+  data: unknown;
+}
+
+/**
+ * Minimal structural interface for a dead-letter store. Implementations
+ * persist failed deliveries so operators can inspect and replay them.
+ */
+export interface WebhookDeadLetterRepository {
+  list(limit: number, offset: number): Promise<WebhookDeadLetterRecord[]>;
+  get(id: string): Promise<WebhookDeadLetterRecord | null>;
+  remove?(id: string): Promise<void>;
 }
 
 export class WebhookDispatcher {
@@ -45,22 +212,41 @@ export class WebhookDispatcher {
   private backoffFactor: number;
   private readonly deliveryLogPath: string;
   private deliveryLogWrite: Promise<void> = Promise.resolve();
+  private readonly maxDeliveryLogSize: number;
+
+  private readonly redis?: WebhookRedisLike;
+  private readonly queue?: WebhookQueueLike;
+  private readonly deadLetterQueue?: WebhookQueueLike;
+  private readonly retryDelaysMs: readonly number[];
+  private readonly deadLetterRepository?: WebhookDeadLetterRepository;
 
   constructor(opts: WebhookDispatcherOpts = {}) {
     this.timeoutMs = opts.timeoutMs ?? 5000;
     this.maxRetries = opts.maxRetries ?? 3;
     this.initialDelayMs = opts.initialDelayMs ?? 200;
     this.backoffFactor = opts.backoffFactor ?? 2;
+    this.maxDeliveryLogSize = opts.maxDeliveryLogSize ?? 500;
     this.deliveryLogPath =
       opts.deliveryLogPath ??
       process.env.LUMEN_WEBHOOK_DELIVERY_LOG_PATH ??
       path.join(process.cwd(), "data", "webhook-deliveries.jsonl");
+
+    this.redis = opts.redis;
+    this.queue = opts.queue;
+    this.deadLetterQueue = opts.deadLetterQueue;
+    this.retryDelaysMs = opts.retryDelaysMs ?? WEBHOOK_RETRY_DELAYS_MS;
+    this.deadLetterRepository = opts.deadLetterRepository;
 
     if (opts.webhooks) {
       for (const wh of opts.webhooks) {
         this.register(wh);
       }
     }
+  }
+
+  /** True when the persistent BullMQ retry pipeline is configured. */
+  private get usesPersistentQueue(): boolean {
+    return Boolean(this.redis && this.queue);
   }
 
   register(config: WebhookConfig): void {
@@ -108,6 +294,7 @@ export class WebhookDispatcher {
     if (!wh) throw new Error(`Webhook not found: ${id}`);
 
     const payload = {
+      schemaVersion: WEBHOOK_PAYLOAD_SCHEMA_VERSION,
       id: randomUUID(),
       event: "test.ping" as WebhookEventType,
       timestamp: new Date().toISOString(),
@@ -147,6 +334,218 @@ export class WebhookDispatcher {
     return { success, statusCode, attempts: 1, responseTimeMs };
   }
 
+  /**
+   * List all persisted delivery attempts for a given webhook, newest first.
+   * Returns an empty array when the webhook has no recorded deliveries.
+   */
+  async listDeliveries(webhookId: string): Promise<WebhookDeliveryRecord[]> {
+    const entries = await this.getDeliveryLog();
+    return entries
+      .filter((entry) => entry.webhookId === webhookId)
+      .map((entry) => this.toDeliveryRecord(entry))
+      .sort((a, b) => b.deliveredAt.localeCompare(a.deliveredAt));
+  }
+
+  /**
+   * Re-enqueue a previously failed delivery for another attempt.
+   * Returns the updated delivery record, or `null` if the delivery is unknown.
+   */
+  async retryDelivery(deliveryId: string): Promise<WebhookDeliveryRecord | null> {
+    const entries = await this.getDeliveryLog();
+    const matching = entries.filter((entry) => entry.deliveryId === deliveryId);
+    if (matching.length === 0) {
+      return null;
+    }
+
+    const latest = matching[matching.length - 1];
+    const webhook = this.webhooks.get(latest.webhookId);
+    if (!webhook) {
+      logger.warn(
+        { deliveryId, webhookId: latest.webhookId },
+        "Cannot retry delivery: webhook no longer registered",
+      );
+      return null;
+    }
+
+    const payload: WebhookPayload<unknown> = {
+      id: deliveryId,
+      event: latest.event,
+      timestamp: latest.timestamp,
+      data: latest.data,
+    };
+
+    const result = await this.attemptDelivery(webhook, payload, 1);
+
+    const record: WebhookDeliveryRecord = {
+      deliveryId,
+      webhookId: webhook.id,
+      url: webhook.url,
+      event: latest.event,
+      attempt: 1,
+      success: result.success,
+      statusCode: result.statusCode,
+      error: result.error,
+      timestamp: payload.timestamp,
+      deliveredAt: new Date().toISOString(),
+      data: payload.data,
+      deadLettered: false,
+    };
+
+    await this.persistDeliveryLog([
+      {
+        webhookId: record.webhookId,
+        url: record.url,
+        success: record.success,
+        statusCode: record.statusCode,
+        attempts: record.attempt,
+        error: record.error,
+        deliveryId: record.deliveryId,
+        event: record.event,
+        timestamp: record.timestamp,
+        deliveredAt: record.deliveredAt,
+        data: record.data,
+      },
+    ]);
+
+    if (!result.success) {
+      await this.routeToDeadLetter(record, result.error);
+    }
+
+    return record;
+  }
+
+  /**
+   * List dead-lettered deliveries, newest first, for operator inspection.
+   * Delegates to the configured repository when present; otherwise derives
+   * the list from the delivery log.
+   */
+  async listDeadLetters(limit = 50, offset = 0): Promise<WebhookDeadLetterRecord[]> {
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 50;
+    const safeOffset = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
+
+    if (this.deadLetterRepository) {
+      return this.deadLetterRepository.list(safeLimit, safeOffset);
+    }
+
+    const entries = await this.getDeliveryLog();
+    return entries
+      .filter((entry) => entry.deadLettered === true)
+      .map((entry) => this.toDeadLetterRecord(entry))
+      .sort((a, b) => b.deadLetteredAt.localeCompare(a.deadLetteredAt))
+      .slice(safeOffset, safeOffset + safeLimit);
+  }
+
+  /**
+   * Replay a dead-lettered delivery. The payload is re-signed with the
+   * webhook's *current* secret before being re-dispatched, so rotated
+   * secrets are honoured. Returns the delivery result, or `null` when the
+   * dead-letter entry or its webhook can no longer be found.
+   */
+  async replayDeadLetter(id: string): Promise<WebhookDeliveryRecord | null> {
+    const deadLetter = await this.findDeadLetter(id);
+    if (!deadLetter) {
+      return null;
+    }
+
+    const webhook = this.webhooks.get(deadLetter.webhookId);
+    if (!webhook) {
+      logger.warn(
+        { deadLetterId: id, webhookId: deadLetter.webhookId },
+        "Cannot replay dead-letter: webhook no longer registered",
+      );
+      return null;
+    }
+
+    const payload: WebhookPayload<unknown> = {
+      id: deadLetter.deliveryId,
+      event: deadLetter.event,
+      timestamp: deadLetter.timestamp,
+      data: deadLetter.data,
+    };
+
+    // Re-sign with the webhook's current secret. `attemptDelivery` derives the
+    // signature from `webhook.secret` via `generateSignature`, guaranteeing the
+    // replay is signed with the up-to-date secret rather than the stale one
+    // captured when the delivery originally failed.
+    const result = await this.attemptDelivery(webhook, payload, 1);
+
+    const record: WebhookDeliveryRecord = {
+      deliveryId: deadLetter.deliveryId,
+      webhookId: webhook.id,
+      url: webhook.url,
+      event: deadLetter.event,
+      attempt: 1,
+      success: result.success,
+      statusCode: result.statusCode,
+      error: result.error,
+      timestamp: payload.timestamp,
+      deliveredAt: new Date().toISOString(),
+      data: payload.data,
+      deadLettered: false,
+    };
+
+    await this.persistDeliveryLog([
+      {
+        webhookId: record.webhookId,
+        url: record.url,
+        success: record.success,
+        statusCode: record.statusCode,
+        attempts: record.attempt,
+        error: record.error,
+        deliveryId: record.deliveryId,
+        event: record.event,
+        timestamp: record.timestamp,
+        deliveredAt: record.deliveredAt,
+        data: record.data,
+      },
+    ]);
+
+    if (result.success) {
+      if (this.deadLetterRepository?.remove) {
+        try {
+          await this.deadLetterRepository.remove(id);
+        } catch (err: unknown) {
+          logger.error(
+            { error: err, deadLetterId: id },
+            "Failed to remove replayed dead-letter entry",
+          );
+        }
+      }
+    } else {
+      await this.routeToDeadLetter(record, result.error);
+    }
+
+    return record;
+  }
+
+  private async findDeadLetter(id: string): Promise<WebhookDeadLetterRecord | null> {
+    if (this.deadLetterRepository) {
+      return this.deadLetterRepository.get(id);
+    }
+
+    const entries = await this.getDeliveryLog();
+    const entry = entries.find(
+      (candidate) => candidate.deadLettered === true && candidate.deliveryId === id,
+    );
+    return entry ? this.toDeadLetterRecord(entry) : null;
+  }
+
+  private toDeadLetterRecord(entry: WebhookDeliveryLogEntry): WebhookDeadLetterRecord {
+    return {
+      id: entry.deliveryId,
+      deliveryId: entry.deliveryId,
+      webhookId: entry.webhookId,
+      url: entry.url,
+      event: entry.event,
+      attempt: entry.attempts,
+      error: entry.error,
+      statusCode: entry.statusCode,
+      timestamp: entry.timestamp,
+      deadLetteredAt: entry.deliveredAt,
+      data: entry.data,
+    };
+  }
+
   async getDeliveryLog(): Promise<WebhookDeliveryLogEntry[]> {
     let contents: string;
     try {
@@ -171,11 +570,33 @@ export class WebhookDispatcher {
         recursive: true,
         mode: 0o700,
       });
-      const lines = entries.map((entry) => JSON.stringify(entry)).join("\n");
-      await fs.promises.appendFile(this.deliveryLogPath, `${lines}\n`, {
+
+      let existingEntries: WebhookDeliveryLogEntry[] = [];
+      try {
+        const contents = await fs.promises.readFile(this.deliveryLogPath, "utf8");
+        existingEntries = contents
+          .split("\n")
+          .filter((line) => line.length > 0)
+          .map((line) => JSON.parse(line) as WebhookDeliveryLogEntry);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw error;
+        }
+      }
+
+      const combined = [...existingEntries, ...entries];
+      const capped =
+        this.maxDeliveryLogSize > 0 && combined.length > this.maxDeliveryLogSize
+          ? combined.slice(combined.length - this.maxDeliveryLogSize)
+          : combined;
+
+      const lines = capped.map((entry) => JSON.stringify(entry)).join("\n");
+      const tempPath = `${this.deliveryLogPath}.${randomUUID()}.tmp`;
+      await fs.promises.writeFile(tempPath, lines.length > 0 ? `${lines}\n` : "", {
         encoding: "utf8",
         mode: 0o600,
       });
+      await fs.promises.rename(tempPath, this.deliveryLogPath);
     });
     this.deliveryLogWrite = write.catch((error: unknown) => {
       logger.error({ error }, "Failed to persist webhook delivery log");
@@ -191,6 +612,7 @@ export class WebhookDispatcher {
 
   createPayload<T>(event: WebhookEventType, data: T): WebhookPayload<T> {
     return {
+      schemaVersion: WEBHOOK_PAYLOAD_SCHEMA_VERSION,
       id: randomUUID(),
       event,
       timestamp: new Date().toISOString(),
@@ -200,6 +622,166 @@ export class WebhookDispatcher {
 
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private toDeliveryRecord(entry: WebhookDeliveryLogEntry): WebhookDeliveryRecord {
+    return {
+      deliveryId: entry.deliveryId,
+      webhookId: entry.webhookId,
+      url: entry.url,
+      event: entry.event,
+      attempt: entry.attempts,
+      success: entry.success,
+      statusCode: entry.statusCode,
+      error: entry.error,
+      timestamp: entry.timestamp,
+      deliveredAt: entry.deliveredAt,
+      data: entry.data,
+    };
+  }
+
+  /**
+   * Perform a single delivery attempt against a webhook endpoint.
+   */
+  private async attemptDelivery(
+    webhook: WebhookConfig,
+    payload: WebhookPayload<unknown>,
+    attempt: number,
+  ): Promise<WebhookDeliveryResult> {
+    const body = JSON.stringify(payload);
+    const signature = this.generateSignature(body, webhook.secret);
+
+    let statusCode: number | undefined;
+    let error: string | undefined;
+    let success = false;
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+      const res = await fetch(webhook.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Lumen-Signature": signature,
+          "X-Lumen-Event": payload.event,
+          "X-Lumen-Delivery": payload.id,
+          "X-Lumen-Attempt": String(attempt),
+        },
+        body,
+        signal: controller.signal,
+      });
+
+      clearTimeout(timer);
+      statusCode = res.status;
+      success = res.ok;
+      if (!success) {
+        error = `HTTP ${res.status}: ${res.statusText}`;
+      }
+    } catch (err: unknown) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+
+    return {
+      webhookId: webhook.id,
+      url: webhook.url,
+      success,
+      statusCode,
+      attempts: attempt,
+      error: success ? undefined : error,
+    } as WebhookDeliveryResult;
+  }
+
+  /**
+   * Route a permanently failed delivery to the dead-letter queue (when
+   * configured) and log the failure for the audit trail.
+   */
+  private async routeToDeadLetter(
+    record: WebhookDeliveryRecord,
+    lastError?: string,
+  ): Promise<void> {
+    logger.error(
+      {
+        deliveryId: record.deliveryId,
+        webhookId: record.webhookId,
+        attempts: record.attempt,
+        error: lastError ?? record.error,
+      },
+      "Webhook delivery exhausted retries; routing to dead-letter queue",
+    );
+
+    if (!this.deadLetterQueue) {
+      return;
+    }
+
+    try {
+      await this.deadLetterQueue.add(
+        "dead-letter",
+        {
+          deliveryId: record.deliveryId,
+          webhookId: record.webhookId,
+          url: record.url,
+          secret: "",
+          event: record.event,
+          payload: {
+            id: record.deliveryId,
+            event: record.event,
+            timestamp: record.timestamp,
+            data: record.data,
+          },
+          attempt: record.attempt,
+          lastError: lastError ?? record.error,
+          lastStatusCode: record.statusCode,
+        },
+        {
+          removeOnComplete: false,
+          removeOnFail: false,
+        },
+      );
+    } catch (err: unknown) {
+      logger.error(
+        { error: err, deliveryId: record.deliveryId },
+        "Failed to enqueue webhook delivery to dead-letter queue",
+      );
+    }
+  }
+
+  /**
+   * Enqueue a delivery attempt on the persistent BullMQ queue with the
+   * appropriate custom backoff delay for the given attempt number.
+   */
+  private async enqueueAttempt(
+    webhook: WebhookConfig,
+    payload: WebhookPayload<unknown>,
+    attempt: number,
+    lastError?: string,
+    lastStatusCode?: number,
+  ): Promise<void> {
+    if (!this.queue) return;
+
+    const delay = attempt > 1 ? this.retryDelaysMs[attempt - 2] ?? 0 : 0;
+
+    await this.queue.add(
+      "deliver",
+      {
+        deliveryId: payload.id,
+        webhookId: webhook.id,
+        url: webhook.url,
+        secret: webhook.secret,
+        event: payload.event,
+        payload,
+        attempt,
+        lastError,
+        lastStatusCode,
+      },
+      {
+        delay,
+        attempts: 1,
+        removeOnComplete: true,
+        removeOnFail: false,
+        jobId: `${payload.id}:${attempt}`,
+      },
+    );
   }
 
   async dispatch<T>(event: WebhookEventType, data: T): Promise<WebhookDeliveryResult[]> {
@@ -212,10 +794,12 @@ export class WebhookDispatcher {
     }
 
     const payload = this.createPayload(event, data);
-    const body = JSON.stringify(payload);
+
+    if (this.usesPersistentQueue) {
+      return this.dispatchPersistent(matchingWebhooks, payload);
+    }
 
     const deliveryPromises = matchingWebhooks.map(async (wh) => {
-      const signature = this.generateSignature(body, wh.secret);
       let attempts = 0;
       let lastStatusCode: number | undefined;
       let lastError: string | undefined;
@@ -223,39 +807,24 @@ export class WebhookDispatcher {
 
       while (attempts <= this.maxRetries) {
         attempts++;
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+        const result = await this.attemptDelivery(wh, payload, attempts);
+        lastStatusCode = result.statusCode;
 
-          const res = await fetch(wh.url, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-Lumen-Signature": signature,
-              "X-Lumen-Event": event,
-              "X-Lumen-Delivery": payload.id,
-            },
-            body,
-            signal: controller.signal,
-          });
+        if (result.success) {
+          success = true;
+          break;
+        }
 
-          clearTimeout(timer);
-          lastStatusCode = res.status;
+        lastError = result.error;
 
-          if (res.ok) {
-            success = true;
-            break;
-          }
-
-          // If client error (other than 429 Too Many Requests), do not retry
-          if (res.status >= 400 && res.status < 500 && res.status !== 429) {
-            lastError = `HTTP ${res.status}: ${res.statusText}`;
-            break;
-          }
-
-          lastError = `HTTP ${res.status}: ${res.statusText}`;
-        } catch (err: unknown) {
-          lastError = err instanceof Error ? err.message : String(err);
+        // If client error (other than 429 Too Many Requests), do not retry
+        if (
+          lastStatusCode !== undefined &&
+          lastStatusCode >= 400 &&
+          lastStatusCode < 500 &&
+          lastStatusCode !== 429
+        ) {
+          break;
         }
 
         if (attempts <= this.maxRetries) {
@@ -295,5 +864,162 @@ export class WebhookDispatcher {
     );
 
     return results;
+  }
+
+  /**
+   * Persistent delivery path: enqueue the first attempt on the BullMQ queue.
+   * Subsequent attempts are scheduled by the worker via `processQueueJob`.
+   * The returned results describe the enqueue outcome (attempt 1 pending).
+   */
+  private async dispatchPersistent(
+    webhooks: WebhookConfig[],
+    payload: WebhookPayload<unknown>,
+  ): Promise<WebhookDeliveryResult[]> {
+    const deliveredAt = new Date().toISOString();
+    const results: WebhookDeliveryResult[] = [];
+
+    for (const wh of webhooks) {
+      try {
+        await this.enqueueAttempt(wh, payload, 1);
+        results.push({
+          webhookId: wh.id,
+          url: wh.url,
+          success: true,
+          attempts: 1,
+          error: undefined,
+        } as WebhookDeliveryResult);
+      } catch (err: unknown) {
+        const error = err instanceof Error ? err.message : String(err);
+        logger.error(
+          { error, webhookId: wh.id, deliveryId: payload.id },
+          "Failed to enqueue webhook delivery",
+        );
+        results.push({
+          webhookId: wh.id,
+          url: wh.url,
+          success: false,
+          attempts: 0,
+          error,
+        } as WebhookDeliveryResult);
+      }
+    }
+
+    await this.persistDeliveryLog(
+      results.map((result) => ({
+        ...result,
+        deliveryId: payload.id,
+        event: payload.event,
+        timestamp: payload.timestamp,
+        deliveredAt,
+        data: payload.data,
+      })),
+    );
+
+    return results;
+  }
+
+  /**
+   * Process a single job pulled from the BullMQ queue by a worker.
+   * Performs one delivery attempt, persists the attempt, and either schedules
+   * the next retry (with the configured backoff) or routes the delivery to
+   * the dead-letter queue once the retry schedule is exhausted.
+   */
+  async processQueueJob(data: WebhookQueueJobData): Promise<WebhookDeliveryRecord> {
+    const webhook = this.webhooks.get(data.webhookId);
+    const deliveredAt = new Date().toISOString();
+
+    if (!webhook) {
+      const record: WebhookDeliveryRecord = {
+        deliveryId: data.deliveryId,
+        webhookId: data.webhookId,
+        url: data.url,
+        event: data.event,
+        attempt: data.attempt,
+        success: false,
+        error: `Webhook not found: ${data.webhookId}`,
+        timestamp: data.payload.timestamp,
+        deliveredAt,
+        data: data.payload.data,
+        deadLettered: true,
+      };
+      await this.persistDeliveryLog([
+        {
+          webhookId: record.webhookId,
+          url: record.url,
+          success: false,
+          statusCode: undefined,
+          attempts: record.attempt,
+          error: record.error,
+          deliveryId: record.deliveryId,
+          event: record.event,
+          timestamp: record.timestamp,
+          deliveredAt: record.deliveredAt,
+          data: record.data,
+        },
+      ]);
+      await this.routeToDeadLetter(record, record.error);
+      return record;
+    }
+
+    const result = await this.attemptDelivery(webhook, data.payload, data.attempt);
+
+    const record: WebhookDeliveryRecord = {
+      deliveryId: data.deliveryId,
+      webhookId: webhook.id,
+      url: webhook.url,
+      event: data.event,
+      attempt: data.attempt,
+      success: result.success,
+      statusCode: result.statusCode,
+      error: result.error,
+      timestamp: data.payload.timestamp,
+      deliveredAt,
+      data: data.payload.data,
+      deadLettered: false,
+    };
+
+    await this.persistDeliveryLog([
+      {
+        webhookId: record.webhookId,
+        url: record.url,
+        success: record.success,
+        statusCode: record.statusCode,
+        attempts: record.attempt,
+        error: record.error,
+        deliveryId: record.deliveryId,
+        event: record.event,
+        timestamp: record.timestamp,
+        deliveredAt: record.deliveredAt,
+        data: record.data,
+      },
+    ]);
+
+    if (result.success) {
+      return record;
+    }
+
+    const isClientError =
+      result.statusCode !== undefined &&
+      result.statusCode >= 400 &&
+      result.statusCode < 500 &&
+      result.statusCode !== 429;
+
+    const maxAttempts = this.retryDelaysMs.length + 1;
+    const canRetry = !isClientError && data.attempt < maxAttempts;
+
+    if (canRetry) {
+      await this.enqueueAttempt(
+        webhook,
+        data.payload,
+        data.attempt + 1,
+        result.error,
+        result.statusCode,
+      );
+    } else {
+      record.deadLettered = true;
+      await this.routeToDeadLetter(record, result.error);
+    }
+
+    return record;
   }
 }

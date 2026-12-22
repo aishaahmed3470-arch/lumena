@@ -196,6 +196,10 @@ Step-by-step guides for common integration patterns:
 | Guide | Description |
 | --- | --- |
 | [Gasless Transactions](docs/guides/gasless-transactions.md) | End-to-end walkthrough of Stellar Fee-Bump (CAP-0015) and how Lumen abstracts gas fees — with code examples for `@lumen/web-sdk`, `@lumen/react`, and the raw REST API. |
+| [Production Deployment](docs/guides/deployment.md) | End-to-end guide to running the server in production: Docker Compose, Redis for sequences/rate limits, secrets management, reverse proxy, health probes, Prometheus scraping, and upgrade/rollback. |
+| [Troubleshooting](docs/troubleshooting.md) | Common error codes and messages (policy denied, `tx_bad_seq`, fee-bump rejected, KMS permission errors, CORS) mapped to causes and fixes. |
+| [Glossary](docs/glossary.md) | Glossary of terms: seedless, gasless, sponsorship, 2-of-2, co-sign, and more. |
+| [FAQ](docs/faq.md) | Frequently asked questions. |
 
 ---
 
@@ -209,8 +213,20 @@ Automated security analysis runs on every push and pull request via GitHub Actio
 
 See [docs/SECURITY.md](docs/SECURITY.md) for the full security policy, vulnerability reporting instructions, and security best practices for production deployments.
 
+For an analysis of what a compromised server, sponsor key, signer backend, or client can and cannot do, see the [Threat Model](docs/threat-model.md).
+
+Incident response procedures for sponsor balance depletion, Horizon outages, signer failures, and replay/fraud alerts are documented in the [Runbooks](docs/runbooks/).
+
 ---
 
 ## License
 
 MIT
+
+## Handsoff notes
+
+<!-- handsoff-issue-357 -->
+- #357: [Feature] server: DELETE /policy/:walletId is not wrapped in wrapHandler, so thrown errors bypass the global error handler
+
+<!-- handsoff-issue-358 -->
+- #358: [Feature] token-sep41: zero-amount transfers succeed silently instead of being rejected

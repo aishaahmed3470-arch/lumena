@@ -1,5 +1,6 @@
 import { useCallback, useState } from "react";
-import { useLumen } from "./context.js";
+import { resolveDestination } from "@lumen/core";
+import { useLumenClient } from "./context.js";
 
 export interface SendPaymentParams {
   walletId: string;
@@ -21,7 +22,7 @@ export interface UseSendPaymentResult {
 }
 
 export function useSendPayment(): UseSendPaymentResult {
-  const { client } = useLumen();
+  const client = useLumenClient();
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -40,7 +41,7 @@ export function useSendPayment(): UseSendPaymentResult {
       try {
         const result = await client.sendPayment(
           walletId,
-          destination,
+          await resolveDestination(destination),
           assetCode,
           amount
         );

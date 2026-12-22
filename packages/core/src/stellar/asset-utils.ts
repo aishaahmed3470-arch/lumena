@@ -28,26 +28,27 @@ export function parseAsset(identifier: string): Asset {
     return Asset.native();
   }
 
-  const parts = trimmed.split(":");
+  return parseIssuedAssetIdentifier(trimmed);
+}
+
+/** Parse an exact, case-sensitive CODE:ISSUER pair without trimming or native aliases. */
+export function parseIssuedAssetIdentifier(identifier: string): Asset {
+  if (typeof identifier !== "string") {
+    throw new Error('Invalid asset identifier: expected format "CODE:ISSUER"');
+  }
+  const parts = identifier.split(":");
   if (parts.length !== 2) {
-    throw new Error(
-      `Invalid asset identifier "${identifier}": expected format "CODE:ISSUER" or "native"`,
-    );
+    throw new Error('Invalid asset identifier: expected format "CODE:ISSUER"');
   }
 
   const [code, issuer] = parts;
-  if (!code || code.length < 1 || code.length > 12 || !/^[a-zA-Z0-9]+$/.test(code)) {
-    throw new Error(
-      `Invalid asset code "${code}": must be 1-12 alphanumeric characters`,
-    );
+  if (!code || !/^[A-Za-z0-9]{1,12}$/.test(code) || code.trim() !== code) {
+    throw new Error("Invalid asset code: must be 1-12 alphanumeric characters");
   }
-
-  if (!issuer || issuer.length !== 56 || !StrKey.isValidEd25519PublicKey(issuer)) {
-    throw new Error(
-      `Invalid asset issuer "${issuer}": must be a valid 56-character Ed25519 public key`,
-    );
+  if (!issuer || !/^G[A-Z2-7]{55}$/.test(issuer) || issuer.length !== 56
+      || !StrKey.isValidEd25519PublicKey(issuer)) {
+    throw new Error("Invalid asset issuer: must be a valid 56-character Ed25519 public key");
   }
-
   return new Asset(code, issuer);
 }
 

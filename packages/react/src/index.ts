@@ -1,13 +1,29 @@
 "use client";
 
-export { LumenProvider, useLumen, LumenServerProvider } from "./context.js";
+export {
+  LumenProvider,
+  useLumen,
+  LumenServerProvider,
+  useLumenClient,
+  useLumenNetwork,
+  useLumenWallet,
+  useLumenSelector,
+  useLumenStore,
+} from "./context.js";
 export type {
   LumenContextValue,
   LumenProviderProps,
   LumenServerProviderProps,
+  LumenNetwork,
+  LumenState,
+  LumenSelector,
+  LumenStore,
 } from "./context.js";
 
 export { useIsMounted } from "./hooks/use-is-mounted.js";
+
+export { useAsyncResource, usePolling, useRefetchOnFocus } from "./use-async-resource.js";
+export type { UseAsyncResourceOptions, UseAsyncResourceResult } from "./use-async-resource.js";
 
 export { useWallet } from "./use-wallet.js";
 export type { UseWalletResult } from "./use-wallet.js";
@@ -15,8 +31,15 @@ export type { UseWalletResult } from "./use-wallet.js";
 export { useCreateWallet } from "./use-create-wallet.js";
 export type { CreateWalletResult, UseCreateWalletResult } from "./use-create-wallet.js";
 
+export { useDebouncedAddressValidation } from "./use-debounced-address-validation.js";
+export type {
+  DebouncedAddressValidationResult,
+  UseDebouncedAddressValidationOptions,
+} from "./use-debounced-address-validation.js";
 export { useBalance } from "./use-balance.js";
 export type { UseBalanceResult } from "./use-balance.js";
+export { useBalanceSuspense, useWalletBalance } from "./use-balance-suspense.js";
+export type { UseBalanceOptions } from "./use-balance-suspense.js";
 
 export { useSendPayment } from "./use-send-payment.js";
 export type {
@@ -24,6 +47,10 @@ export type {
   SendPaymentResult,
   UseSendPaymentResult,
 } from "./use-send-payment.js";
+
+// #584 — Issuer authorization / clawback flags for swap and send warnings
+export { useAssetFlags } from "./use-asset-flags.js";
+export type { UseAssetFlagsResult } from "./use-asset-flags.js";
 
 // #262 — Gasless payments with optimistic balance updates and auto-rollback
 export { useGaslessTransaction } from "./use-gasless-transaction.js";
@@ -103,6 +130,15 @@ export type {
   UseNetworkHealthResult,
 } from "./use-network-health.js";
 
+// #591 — Fee estimation with polling and surge indicator
+export { useFeeEstimate } from "./use-fee-estimate.js";
+export type {
+  FeeEstimate,
+  FeeEstimateStats,
+  UseFeeEstimateOptions,
+  UseFeeEstimateResult,
+} from "./use-fee-estimate.js";
+
 // #281 — i18n framework
 export { useTranslation, resolveTranslations, translations } from "./i18n/index.js";
 export type { LumenLocale, LumenTranslations, LumenI18nContextValue } from "./i18n/index.js";
@@ -130,6 +166,13 @@ export type {
   LumenConnectModalTheme,
 } from "./components/LumenConnectModal.js";
 
+// #258 — Multi-network context switcher and network status bar
+export { LumenNetworkBar } from "./components/LumenNetworkBar.js";
+export type {
+  LumenNetworkBarProps,
+  LumenNetworkLatencyStatus,
+} from "./components/LumenNetworkBar.js";
+
 export { LumenSwapWidget } from "./components/LumenSwapWidget.js";
 export type { LumenSwapWidgetProps } from "./components/LumenSwapWidget.js";
 // #266 — QR scanner with camera access, flash toggle, and URI parsing
@@ -139,6 +182,19 @@ export type {
   LumenQrScanResult,
   LumenQrScanResultType,
 } from "./components/LumenQrScanner.js";
+
+// #590 — Receive card with SEP-0007 QR code and copy button
+export { LumenReceive, buildSep7PayUri } from "./components/LumenReceive.js";
+export type { LumenReceiveProps, Sep7PayParams } from "./components/LumenReceive.js";
+
+// #589 — Prebuilt send form with federation/muxed support and review step
+export { LumenSendForm, isFederationAddress } from "./components/LumenSendForm.js";
+export type {
+  LumenSendFormProps,
+  LumenSendFormValues,
+  LumenSendMemoType,
+  LumenFederationRecord,
+} from "./components/LumenSendForm.js";
 
 // #276 — Error boundary with sanitized diagnostics export
 export { LumenErrorBoundary } from "./components/LumenErrorBoundary.js";

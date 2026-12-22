@@ -1,19 +1,3 @@
-[package]
-name = "session-keys"
-version = "0.1.0"
-edition = "2021"
-
-[lib]
-crate-type = ["cdylib", "rlib"]
-
-[dependencies]
-soroban-sdk = { version = "21.0.0" }
-
-[dev-dependencies]
-soroban-sdk = { version = "21.0.0", features = ["testutils"] }
-```
-
-```rust
 #![no_std]
 
 use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Symbol, Vec};
@@ -39,13 +23,33 @@ pub struct SessionKey {
 pub enum DataKey {
     /// Keyed by (owner, session_key).
     Session(Address, Address),
+    /// Index: session_key -> owner (for validate lookup).
+    OwnerIndex(Address),
+    /// Maximum session key lifetime in seconds, configured at init.
+    MaxTtl,
 }
+
+/// Semantic version of this contract, kept in sync with `Cargo.toml`.
+pub const CONTRACT_VERSION: u32 = 1;
 
 #[contract]
 pub struct SessionKeysContract;
 
 #[contractimpl]
 impl SessionKeysContract {
+    /// Returns the contract version.
+    pub fn version(_env: Env) -> u32 {
+        CONTRACT_VERSION
+    }
+
+    /// Configure the maximum session key lifetime, in seconds.
+    pub fn initialize(env: Env, max_ttl: u64) {
+        if env.storage().instance().has(&DataKey::MaxTtl) {
+            panic!("session keys already initialized");
+        }
+        env.storage().instance().set(&DataKey::MaxTtl, &max_ttl);
+    }
+
     /// Register a new session key for `owner`. Requires owner authorization.
     pub fn register_session_key(
         env: Env,
@@ -63,6 +67,17 @@ impl SessionKeysContract {
             panic!("session key already registered");
         }
 
+        // Reject expiries beyond the configured maximum lifetime.
+        let now = env.ledger().timestamp();
+        let max_ttl: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxTtl)
+            .unwrap_or(u64::MAX);
+        if valid_until > now.saturating_add(max_ttl) {
+            panic!("session key expiry exceeds max_ttl");
+        }
+
         let record = SessionKey {
             valid_until,
             allowed_contracts,
@@ -72,17 +87,40 @@ impl SessionKeysContract {
         };
 
         env.storage().persistent().set(&key, &record);
+        // Write reverse index so validate_session_call can find the owner.
+        env.storage()
+            .persistent()
+            .set(&DataKey::OwnerIndex(session_key.clone()), &owner);
+
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "session_keys"),
+            Symbol::new(&env, "register"),
+            &owner,
+            (session_key, valid_until),
+        );
     }
 
     /// Revoke an existing session key. Requires owner authorization.
     pub fn revoke_session_key(env: Env, owner: Address, session_key: Address) {
         owner.require_auth();
 
-        let key = DataKey::Session(owner, session_key);
+        let key = DataKey::Session(owner.clone(), session_key.clone());
         if !env.storage().persistent().has(&key) {
             panic!("session key not found");
         }
         env.storage().persistent().remove(&key);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::OwnerIndex(session_key.clone()));
+
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "session_keys"),
+            Symbol::new(&env, "revoke"),
+            &owner,
+            session_key,
+        );
     }
 
     /// Validate a call made by `session_key` against `target` invoking `method`
@@ -94,21 +132,32 @@ impl SessionKeysContract {
         method: Symbol,
         amount: i128,
     ) -> bool {
-        // Locate the session record. The caller supplies the session key; we
-        // search all owners is not feasible, so the session key must be
-        // resolvable. We store an index from session_key -> owner to support
-        // lookup by session key alone.
-        let owner_key = DataKey::Session(session_key.clone(), session_key.clone());
-        // The above is a placeholder; real lookup uses the index below.
-        let _ = owner_key;
+        let allowed = Self::check_session_call(&env, &session_key, &target, &method, amount);
+        if !allowed {
+            event_schema::publish(
+                &env,
+                Symbol::new(&env, "session_keys"),
+                Symbol::new(&env, "validate_failure"),
+                &session_key,
+                (target, method, amount),
+            );
+        }
+        allowed
+    }
 
-        // Resolve owner via index.
-        let index_key = DataKey::Session(session_key.clone(), session_key.clone());
-        let _ = index_key;
-
-        // Fallback: attempt direct lookup using session_key as both owner and
-        // key is not valid. Instead, we rely on the index stored at registration.
-        let owner = match Self::resolve_owner(&env, &session_key) {
+    /// Check a session call against its record, updating cumulative spend.
+    fn check_session_call(
+        env: &Env,
+        session_key: &Address,
+        target: &Address,
+        method: &Symbol,
+        amount: i128,
+    ) -> bool {
+        let owner = match env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::OwnerIndex(session_key.clone()))
+        {
             Some(o) => o,
             None => return false,
         };
@@ -126,12 +175,12 @@ impl SessionKeysContract {
         }
 
         // Reject unlisted targets.
-        if !record.allowed_contracts.contains(&target) {
+        if !record.allowed_contracts.contains(target) {
             return false;
         }
 
         // Reject unlisted methods.
-        if !record.allowed_methods.contains(&method) {
+        if !record.allowed_methods.contains(method) {
             return false;
         }
 
@@ -147,172 +196,7 @@ impl SessionKeysContract {
 
         true
     }
-
-    /// Internal helper to resolve the owner for a session key.
-    fn resolve_owner(env: &Env, session_key: &Address) -> Option<Address> {
-        let idx_key = DataKey::Session(session_key.clone(), session_key.clone());
-        env.storage().persistent().get(&idx_key)
-    }
-}
-```
-
-```rust
-#![cfg(test)]
-
-use super::*;
-use soroban_sdk::{
-    testutils::{Address as _, Ledger},
-    Address, Env, Symbol, Vec,
-};
-
-fn setup() -> (Env, SessionKeysContractClient<'static>, Address, Address) {
-    let env = Env::default();
-    env.mock_all_auths();
-    let contract_id = env.register_contract(None, SessionKeysContract);
-    let client = SessionKeysContractClient::new(&env, &contract_id);
-    let owner = Address::generate(&env);
-    let session_key = Address::generate(&env);
-    (env, client, owner, session_key)
 }
 
-fn single_addr(env: &Env, a: &Address) -> Vec<Address> {
-    let mut v = Vec::new(env);
-    v.push_back(a.clone());
-    v
-}
-
-fn single_sym(env: &Env, s: &str) -> Vec<Symbol> {
-    let mut v = Vec::new(env);
-    v.push_back(Symbol::new(env, s));
-    v
-}
-
-#[test]
-fn test_successful_validation() {
-    let (env, client, owner, session_key) = setup();
-    let target = Address::generate(&env);
-    let method = Symbol::new(&env, "transfer");
-
-    env.ledger().set_timestamp(1000);
-    client.register_session_key(
-        &owner,
-        &session_key,
-        &2000u64,
-        &single_addr(&env, &target),
-        &single_sym(&env, "transfer"),
-        &1000i128,
-    );
-
-    let ok = client.validate_session_call(&session_key, &target, &method, &100i128);
-    assert!(ok);
-}
-
-#[test]
-fn test_expired_key_rejected() {
-    let (env, client, owner, session_key) = setup();
-    let target = Address::generate(&env);
-    let method = Symbol::new(&env, "transfer");
-
-    env.ledger().set_timestamp(1000);
-    client.register_session_key(
-        &owner,
-        &session_key,
-        &1500u64,
-        &single_addr(&env, &target),
-        &single_sym(&env, "transfer"),
-        &1000i128,
-    );
-
-    env.ledger().set_timestamp(2000);
-    let ok = client.validate_session_call(&session_key, &target, &method, &100i128);
-    assert!(!ok);
-}
-
-#[test]
-fn test_unlisted_target_rejected() {
-    let (env, client, owner, session_key) = setup();
-    let target = Address::generate(&env);
-    let other = Address::generate(&env);
-    let method = Symbol::new(&env, "transfer");
-
-    env.ledger().set_timestamp(1000);
-    client.register_session_key(
-        &owner,
-        &session_key,
-        &2000u64,
-        &single_addr(&env, &target),
-        &single_sym(&env, "transfer"),
-        &1000i128,
-    );
-
-    let ok = client.validate_session_call(&session_key, &other, &method, &100i128);
-    assert!(!ok);
-}
-
-#[test]
-fn test_unlisted_method_rejected() {
-    let (env, client, owner, session_key) = setup();
-    let target = Address::generate(&env);
-    let method = Symbol::new(&env, "withdraw");
-
-    env.ledger().set_timestamp(1000);
-    client.register_session_key(
-        &owner,
-        &session_key,
-        &2000u64,
-        &single_addr(&env, &target),
-        &single_sym(&env, "transfer"),
-        &1000i128,
-    );
-
-    let ok = client.validate_session_call(&session_key, &target, &method, &100i128);
-    assert!(!ok);
-}
-
-#[test]
-fn test_quota_exceeded_rejected() {
-    let (env, client, owner, session_key) = setup();
-    let target = Address::generate(&env);
-    let method = Symbol::new(&env, "transfer");
-
-    env.ledger().set_timestamp(1000);
-    client.register_session_key(
-        &owner,
-        &session_key,
-        &2000u64,
-        &single_addr(&env, &target),
-        &single_sym(&env, "transfer"),
-        &1000i128,
-    );
-
-    let ok = client.validate_session_call(&session_key, &target, &method, &600i128);
-    assert!(ok);
-
-    let ok2 = client.validate_session_call(&session_key, &target, &method, &600i128);
-    assert!(!ok2);
-
-    let ok3 = client.validate_session_call(&session_key, &target, &method, &400i128);
-    assert!(ok3);
-}
-
-#[test]
-fn test_revoked_key_rejected() {
-    let (env, client, owner, session_key) = setup();
-    let target = Address::generate(&env);
-    let method = Symbol::new(&env, "transfer");
-
-    env.ledger().set_timestamp(1000);
-    client.register_session_key(
-        &owner,
-        &session_key,
-        &2000u64,
-        &single_addr(&env, &target),
-        &single_sym(&env, "transfer"),
-        &1000i128,
-    );
-
-    client.revoke_session_key(&owner, &session_key);
-
-    let ok = client.validate_session_call(&session_key, &target, &method, &100i128);
-    assert!(!ok);
-}
+#[cfg(test)]
+mod test;

@@ -268,3 +268,48 @@ describeServer("POST /cosign/batch", () => {
     }
   });
 });
+
+describeNetwork("Horizon failover", () => {
+  it("fails over to a healthy endpoint when the primary is unreachable", async () => {
+    const sponsor = Keypair.random();
+    await fundAccount(sponsor.publicKey());
+
+    const failoverClient = new StellarClient({
+      network: "local",
+      horizonUrl: "http://127.0.0.1:1",
+      horizonUrls: ["http://127.0.0.1:1", HORIZON_URL],
+      rpcUrl: RPC_URL,
+    });
+
+    const account = await failoverClient.horizon.loadAccount(sponsor.publicKey());
+    expect(account.accountId()).toBe(sponsor.publicKey());
+  });
+
+  it("uses the primary endpoint when it is healthy", async () => {
+    const sponsor = Keypair.random();
+    await fundAccount(sponsor.publicKey());
+
+    const failoverClient = new StellarClient({
+      network: "local",
+      horizonUrl: HORIZON_URL,
+      horizonUrls: [HORIZON_URL, "http://127.0.0.1:1"],
+      rpcUrl: RPC_URL,
+    });
+
+    const account = await failoverClient.horizon.loadAccount(sponsor.publicKey());
+    expect(account.accountId()).toBe(sponsor.publicKey());
+  });
+
+  it("throws when all configured endpoints are unreachable", async () => {
+    const failoverClient = new StellarClient({
+      network: "local",
+      horizonUrl: "http://127.0.0.1:1",
+      horizonUrls: ["http://127.0.0.1:1", "http://127.0.0.1:2"],
+      rpcUrl: RPC_URL,
+    });
+
+    await expect(
+      failoverClient.horizon.loadAccount(Keypair.random().publicKey())
+    ).rejects.toThrow();
+  });
+});

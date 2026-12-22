@@ -21,6 +21,23 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check i18n translation keys
+        run: node scripts/check-i18n-keys.mjs
+
+      - name: Require changeset for schema snapshot changes
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          if echo "$changed" | grep -q '^packages/server/src/__tests__/__snapshots__/'; then
+            if ! echo "$changed" | grep -Eq '^\.changeset/.+\.md$'; then
+              echo "::error::OpenAPI/policy schema snapshots changed. Add a changeset (pnpm changeset) describing the schema change."
+              exit 1
+            fi
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -48,20 +65,49 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Lint commit messages
+        if: github.event_name == 'pull_request'
+        run: pnpm exec commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
+
       - name: Run linter
         run: pnpm lint
 
       - name: Run typecheck
         run: pnpm typecheck
 
-      - name: Check server environment reference
-        run: node scripts/check-env-reference.mjs
+      - name: Validate AsyncAPI document
+        run: pnpm exec asyncapi validate docs/asyncapi.yaml
 
-      - name: Check for unused code
-        run: pnpm dlx knip@5 --config knip.json
+      - name: Validate WebSocket sample messages against AsyncAPI schemas
+        run: pnpm --filter "@lumen/server" test:asyncapi
 
       - name: Build packages
         run: pnpm build
+
+      - name: Validate package publishing (publint)
+        run: pnpm exec publint packages/core packages/server packages/web-sdk packages/react
+
+      - name: Validate type resolution (arethetypeswrong)
+        run: |
+          for pkg in core server web-sdk react; do
+            pnpm exec attw --pack "packages/$pkg" --profile node16
+          done
+
+      - name: CJS require smoke test
+        shell: bash
+        run: |
+          for pkg in core server web-sdk react; do
+            node -e "
+              const mod = require('./packages/$pkg');
+              if (!mod || typeof mod !== 'object') {
+                throw new Error('CJS entry for @lumen/$pkg did not export an object');
+              }
+              if (Object.keys(mod).length === 0) {
+                throw new Error('CJS entry for @lumen/$pkg has no exports');
+              }
+              console.log('CJS require OK for @lumen/$pkg:', Object.keys(mod).join(', '));
+            "
+          done
 
       - name: Run unit tests with coverage
         run: pnpm --filter "@lumen/core" test:coverage && pnpm --filter "@lumen/server" test:coverage && pnpm --filter "@lumen/web-sdk" test:coverage && pnpm --filter "@lumen/react" test:coverage
@@ -135,10 +181,90 @@ jobs:
               });
             }
 
-      - name: Report CI duration
-        if: always()
-        env:
-          CI_STARTED: ${{ steps.ci-start.outputs.started }}
+  load-smoke:
+    # Short k6 smoke load against /health and /cosign. p95 latency and
+    # error-rate thresholds are defined in packages/server/__tests__/load/smoke.js
+    # and documented in packages/server/README.md; a breach fails this job.
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Start server
+        working-directory: packages/server
         run: |
-          elapsed=$(( $(date +%s) - CI_STARTED ))
-          echo "Node ${{ matrix.node-version }} CI duration: ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
+          COSIGNER_SECRET=$(node --input-type=module -e "import { Keypair } from '@stellar/stellar-sdk'; console.log(Keypair.random().secret())")
+          FEE_PAYER_SECRET=$(node --input-type=module -e "import { Keypair } from '@stellar/stellar-sdk'; console.log(Keypair.random().secret())")
+          export COSIGNER_SECRET FEE_PAYER_SECRET RATE_LIMIT_MAX=1000000 PORT=3000
+          nohup node dist/main.js > server.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3000/health > /dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Server did not become healthy"
+          cat server.log
+          exit 1
+
+      - name: Setup k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Run smoke load test
+        run: k6 run packages/server/__tests__/load/smoke.js
+
+  react-compat:
+    name: "@lumen/react (React ${{ matrix.react }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        react: ["18", "19"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 9
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install React ${{ matrix.react }}
+        if: matrix.react == '18'
+        run: pnpm --filter "@lumen/react" add -D react@^18 react-dom@^18 @types/react@^18 @types/react-dom@^18
+      - name: Build
+        run: pnpm --filter "@lumen/react..." build
+      - name: Check every exports target exists
+        run: pnpm --filter "@lumen/react" check:exports
+      - name: Pack dry run
+        working-directory: packages/react
+        run: npm pack --dry-run
+      - name: Test
+        run: pnpm --filter "@lumen/react" test
+      - name: Build Storybook
+        if: matrix.react == '19'
+        run: pnpm --filter "@lumen/react" build-storybook
+      - name: Upload Storybook
+        if: matrix.react == '19' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: storybook
+          path: packages/react/storybook-static

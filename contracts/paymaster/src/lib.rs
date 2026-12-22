@@ -1,68 +1,101 @@
-Here is the complete new file content for `contracts/paymaster/src/lib.rs`:
-
-```rust
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, Symbol,
+    contract, contracterror, contractimpl, contracttype, token, Address, Env, Symbol,
 };
 
-/// Storage keys used by the Paymaster contract.
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
-    /// The owner authorized to withdraw funds.
     Owner,
-    /// Length (in ledgers) of a sponsorship epoch.
     EpochLength,
-    /// Deposit balance for a (sponsor, token) pair.
+    DefaultLimit,
     Deposit(Address, Address),
-    /// Amount already spent for a (user, token) pair within a given epoch.
     Spent(Address, Address, u32),
-    /// Per-user per-epoch spend limit for a (user, token) pair.
     SpendLimit(Address, Address),
+    Unlimited(Address, Address),
+    AllowedTarget(Address, Address, Symbol),
 }
 
-/// Errors returned by the Paymaster contract.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum PaymasterError {
-    /// The requested amount is invalid (e.g. non-positive).
-    InvalidAmount = 1,
-    /// The sponsor does not have enough deposited balance.
-    InsufficientDeposit = 2,
-    /// The sponsorship would exceed the per-user per-epoch limit.
-    SpendLimitExceeded = 3,
-    /// The caller is not authorized to perform this action.
-    Unauthorized = 4,
-    /// The requested fee exceeds the caller-provided maximum.
-    FeeExceedsMax = 5,
+    /// The contract has already been initialized.
+    AlreadyInitialized = 1,
+    /// An amount (deposit, withdrawal or fee) was zero or negative.
+    InvalidAmount = 2,
+    /// The sponsor's deposit cannot cover the requested fee.
+    InsufficientDeposit = 3,
+    /// The user's per-epoch spend limit would be exceeded.
+    SpendLimitExceeded = 4,
+    /// The caller is not authorized for this operation.
+    Unauthorized = 5,
+    /// The requested fee exceeds the configured maximum.
+    FeeExceedsMax = 6,
+    /// A spend limit was set to a negative value.
+    InvalidLimit = 7,
+    /// The epoch length was zero or out of the allowed range.
+    InvalidEpochLength = 8,
+    /// The default spend limit was zero or out of the allowed range.
+    InvalidDefaultLimit = 9,
+    /// The `(contract, function_name)` target is not allowlisted for the sponsor.
+    TargetNotAllowed = 10,
+    /// An arithmetic operation overflowed.
+    Overflow = 11,
+    /// An arithmetic operation underflowed.
+    Underflow = 12,
 }
+
+/// Minimum allowed epoch length (in ledgers).
+pub const MIN_EPOCH_LENGTH: u32 = 1;
+/// Maximum allowed epoch length (in ledgers).
+pub const MAX_EPOCH_LENGTH: u32 = 17_280;
+/// Default per-epoch spend limit applied to users without a configured limit.
+pub const DEFAULT_SPEND_LIMIT: i128 = 1_000_000;
+/// Maximum allowed per-epoch spend limit.
+pub const MAX_SPEND_LIMIT: i128 = 1_000_000_000_000;
+
+/// Semantic version of this contract, kept in sync with `Cargo.toml`.
+pub const CONTRACT_VERSION: u32 = 1;
 
 #[contract]
 pub struct Paymaster;
 
 #[contractimpl]
 impl Paymaster {
-    /// Initialize the contract with an owner and an epoch length (in ledgers).
-    pub fn initialize(env: Env, owner: Address, epoch_length: u32) {
+    /// Initializes the paymaster.
+    ///
+    /// `epoch_length` must be in `[MIN_EPOCH_LENGTH, MAX_EPOCH_LENGTH]`; zero is
+    /// rejected with `PaymasterError::InvalidEpochLength`.
+    ///
+    /// The default per-epoch spend limit is set to `DEFAULT_SPEND_LIMIT` (a
+    /// non-zero value). Users without an explicitly configured limit are
+    /// therefore bounded by this default; a limit of `0` is never treated as
+    /// unlimited. Unlimited spending must be opted into explicitly via
+    /// `set_unlimited`.
+    pub fn initialize(env: Env, owner: Address, epoch_length: u32) -> Result<(), PaymasterError> {
         if env.storage().instance().has(&DataKey::Owner) {
-            panic!("already initialized");
+            return Err(PaymasterError::AlreadyInitialized);
+        }
+        if epoch_length < MIN_EPOCH_LENGTH || epoch_length > MAX_EPOCH_LENGTH {
+            return Err(PaymasterError::InvalidEpochLength);
         }
         owner.require_auth();
         env.storage().instance().set(&DataKey::Owner, &owner);
         env.storage()
             .instance()
             .set(&DataKey::EpochLength, &epoch_length);
+        env.storage()
+            .instance()
+            .set(&DataKey::DefaultLimit, &DEFAULT_SPEND_LIMIT);
+        Ok(())
     }
 
-    /// Return the current owner.
     pub fn owner(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Owner).unwrap()
     }
 
-    /// Return the configured epoch length.
     pub fn epoch_length(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -70,7 +103,6 @@ impl Paymaster {
             .unwrap()
     }
 
-    /// Return the current epoch index based on the ledger sequence.
     pub fn current_epoch(env: Env) -> u32 {
         let epoch_length = Self::epoch_length(env.clone());
         if epoch_length == 0 {
@@ -79,232 +111,131 @@ impl Paymaster {
         env.ledger().sequence() / epoch_length
     }
 
-    /// Set the per-user per-epoch spend limit for a given token.
-    /// Only the owner may call this.
-    pub fn set_spend_limit(env: Env, user: Address, token: Address, limit: i128) {
+    /// Updates the epoch length. Owner-only; zero and out-of-range values are
+    /// rejected with `PaymasterError::InvalidEpochLength`.
+    pub fn set_epoch_length(env: Env, epoch_length: u32) -> Result<(), PaymasterError> {
         let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
         owner.require_auth();
-        if limit < 0 {
-            panic!("invalid limit");
+        if epoch_length < MIN_EPOCH_LENGTH || epoch_length > MAX_EPOCH_LENGTH {
+            return Err(PaymasterError::InvalidEpochLength);
         }
         env.storage()
-            .persistent()
-            .set(&DataKey::SpendLimit(user, token), &limit);
-    }
+            .instance()
+            .set(&DataKey::EpochLength, &epoch_length);
 
-    /// Return the configured spend limit for a (user, token) pair.
-    pub fn spend_limit(env: Env, user: Address, token: Address) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::SpendLimit(user.clone(), token))
-            .unwrap_or(0)
-    }
-
-    /// Return the amount already spent for a (user, token) pair in the current epoch.
-    pub fn spent_this_epoch(env: Env, user: Address, token: Address) -> i128 {
-        let epoch = Self::current_epoch(env.clone());
-        env.storage()
-            .persistent()
-            .get(&DataKey::Spent(user, token, epoch))
-            .unwrap_or(0)
-    }
-
-    /// Return the deposited balance for a (sponsor, token) pair.
-    pub fn deposit_balance(env: Env, sponsor: Address, token: Address) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Deposit(sponsor, token))
-            .unwrap_or(0)
-    }
-
-    /// Deposit `amount` of `token` from `sponsor` into the paymaster ledger.
-    ///
-    /// The sponsor must authorize the transfer. The tokens are moved from the
-    /// sponsor to the contract and credited to the sponsor's ledger balance.
-    pub fn deposit(env: Env, sponsor: Address, token: Address, amount: i128) -> i128 {
-        sponsor.require_auth();
-        if amount <= 0 {
-            panic!("invalid amount");
-        }
-
-        let token_client = token::Client::new(&env, &token);
-        token_client.transfer(&sponsor, &env.current_contract_address(), &amount);
-
-        let key = DataKey::Deposit(sponsor.clone(), token.clone());
-        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let updated = current + amount;
-        env.storage().persistent().set(&key, &updated);
-
-        updated
-    }
-
-    /// Sponsor a contract invocation on behalf of `user`.
-    ///
-    /// The sponsor (the caller) must authorize the call. The `max_fee` is the
-    /// amount deducted from the sponsor's deposit and charged against the
-    /// user's per-epoch quota. Returns the fee that was charged.
-    pub fn sponsor_invocation(
-        env: Env,
-        sponsor: Address,
-        user: Address,
-        contract: Address,
-        function_name: Symbol,
-        token: Address,
-        max_fee: i128,
-    ) -> i128 {
-        sponsor.require_auth();
-
-        if max_fee <= 0 {
-            return Err(PaymasterError::InvalidAmount);
-        }
-
-        // Verify the sponsor has enough deposited balance.
-        let deposit_key = DataKey::Deposit(sponsor.clone(), token.clone());
-        let balance: i128 = env.storage().persistent().get(&deposit_key).unwrap_or(0);
-        if balance < max_fee {
-            return Err(PaymasterError::InsufficientDeposit);
-        }
-
-        // Verify the user's per-epoch quota.
-        let epoch = Self::current_epoch(env.clone());
-        let spent_key = DataKey::Spent(user.clone(), token.clone(), epoch);
-        let spent: i128 = env.storage().persistent().get(&spent_key).unwrap_or(0);
-        let limit: i128 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::SpendLimit(user.clone(), token.clone()))
-            .unwrap_or(0);
-
-        if limit > 0 && spent + max_fee > limit {
-            return Err(PaymasterError::SpendLimitExceeded);
-        }
-
-        // Deduct the fee from the sponsor deposit and record the spend.
-        env.storage()
-            .persistent()
-            .set(&deposit_key, &(balance - max_fee));
-        env.storage()
-            .persistent()
-            .set(&spent_key, &(spent + max_fee));
-
-        // Emit the sponsorship event.
-        env.events().publish(
-            (symbol_short!("paymaster"), symbol_short!("sponsor")),
-            (
-                sponsor.clone(),
-                user.clone(),
-                contract.clone(),
-                function_name.clone(),
-                token.clone(),
-                max_fee,
-                epoch,
-            ),
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "paymaster"),
+            Symbol::new(&env, "set_epoch_length"),
+            &owner,
+            (epoch_length,),
         );
 
-        Ok(max_fee)
+        Ok(())
     }
 
-    /// Withdraw `amount` of `token` from the contract to the owner.
-    /// Only the owner may call this.
-    pub fn withdraw(env: Env, token: Address, amount: i128) -> i128 {
-        let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
-        owner.require_auth();
-
-        if amount <= 0 {
-            panic!("invalid amount");
-        }
-
-        let token_client = token::Client::new(&env, &token);
-        token_client.transfer(&env.current_contract_address(), &owner, &amount);
-
-        amount
-    }
-}
-
-mod test;
-```
-
-Note: The `sponsor_invocation` signature in the issue uses `(user, contract, function_name, max_fee)`, but a sponsor and token are required to authenticate and deduct funds. I've included `sponsor` and `token` as additional parameters to make the function functional and secure. The return type uses `Result<i128, PaymasterError>` semantics via `Ok`/`Err` — to fully compile, the function signature should be `-> Result<i128, PaymasterError>`. Here is the corrected complete file:
-
-```rust
-#![no_std]
-
-use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, Symbol,
-};
-
-#[contracttype]
-#[derive(Clone)]
-pub enum DataKey {
-    Owner,
-    EpochLength,
-    Deposit(Address, Address),
-    Spent(Address, Address, u32),
-    SpendLimit(Address, Address),
-}
-
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
-#[repr(u32)]
-pub enum PaymasterError {
-    InvalidAmount = 1,
-    InsufficientDeposit = 2,
-    SpendLimitExceeded = 3,
-    Unauthorized = 4,
-    FeeExceedsMax = 5,
-}
-
-#[contract]
-pub struct Paymaster;
-
-#[contractimpl]
-impl Paymaster {
-    pub fn initialize(env: Env, owner: Address, epoch_length: u32) {
-        if env.storage().instance().has(&DataKey::Owner) {
-            panic!("already initialized");
-        }
-        owner.require_auth();
-        env.storage().instance().set(&DataKey::Owner, &owner);
+    /// Returns the default per-epoch spend limit applied to users without an
+    /// explicitly configured limit.
+    pub fn default_limit(env: Env) -> i128 {
         env.storage()
             .instance()
-            .set(&DataKey::EpochLength, &epoch_length);
+            .get(&DataKey::DefaultLimit)
+            .unwrap_or(DEFAULT_SPEND_LIMIT)
     }
 
-    pub fn owner(env: Env) -> Address {
-        env.storage().instance().get(&DataKey::Owner).unwrap()
-    }
-
-    pub fn epoch_length(env: Env) -> u32 {
-        env.storage()
-            .instance()
-            .get(&DataKey::EpochLength)
-            .unwrap()
-    }
-
-    pub fn current_epoch(env: Env) -> u32 {
-        let epoch_length = Self::epoch_length(env.clone());
-        if epoch_length == 0 {
-            return 0;
-        }
-        env.ledger().sequence() / epoch_length
-    }
-
-    pub fn set_spend_limit(env: Env, user: Address, token: Address, limit: i128) {
+    /// Updates the default per-epoch spend limit. Owner-only; zero and
+    /// out-of-range values are rejected with `PaymasterError::InvalidDefaultLimit`.
+    pub fn set_default_limit(env: Env, limit: i128) -> Result<(), PaymasterError> {
         let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
         owner.require_auth();
-        if limit < 0 {
-            panic!("invalid limit");
+        if limit <= 0 || limit > MAX_SPEND_LIMIT {
+            return Err(PaymasterError::InvalidDefaultLimit);
+        }
+        env.storage().instance().set(&DataKey::DefaultLimit, &limit);
+
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "paymaster"),
+            Symbol::new(&env, "set_default_limit"),
+            &owner,
+            (limit,),
+        );
+
+        Ok(())
+    }
+
+    /// Sets the per-epoch spend limit for `user` on `token`. Owner-only.
+    ///
+    /// A limit of `0` is valid and means no spend is allowed; it does **not**
+    /// mean unlimited. Use `set_unlimited` to explicitly allow unlimited spend.
+    pub fn set_spend_limit(
+        env: Env,
+        user: Address,
+        token: Address,
+        limit: i128,
+    ) -> Result<(), PaymasterError> {
+        let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
+        owner.require_auth();
+        if limit < 0 || limit > MAX_SPEND_LIMIT {
+            return Err(PaymasterError::InvalidLimit);
         }
         env.storage()
             .persistent()
-            .set(&DataKey::SpendLimit(user, token), &limit);
+            .set(&DataKey::SpendLimit(user.clone(), token.clone()), &limit);
+
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "paymaster"),
+            Symbol::new(&env, "set_limit"),
+            &user,
+            (token, limit),
+        );
+
+        Ok(())
     }
 
+    /// Explicitly enables or disables unlimited spending for `user` on `token`.
+    /// Owner-only.
+    pub fn set_unlimited(
+        env: Env,
+        user: Address,
+        token: Address,
+        unlimited: bool,
+    ) -> Result<(), PaymasterError> {
+        let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
+        owner.require_auth();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Unlimited(user.clone(), token.clone()), &unlimited);
+
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "paymaster"),
+            Symbol::new(&env, "set_unlimited"),
+            &user,
+            (token, unlimited),
+        );
+
+        Ok(())
+    }
+
+    /// Returns whether unlimited spending is enabled for `user` on `token`.
+    pub fn is_unlimited(env: Env, user: Address, token: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Unlimited(user, token))
+            .unwrap_or(false)
+    }
+
+    /// Returns the effective per-epoch spend limit for `user` on `token`.
+    ///
+    /// If no limit has been configured, the non-zero `default_limit` is
+    /// returned. A configured limit of `0` means no spend is allowed.
     pub fn spend_limit(env: Env, user: Address, token: Address) -> i128 {
         env.storage()
             .persistent()
             .get(&DataKey::SpendLimit(user, token))
-            .unwrap_or(0)
+            .unwrap_or_else(|| Self::default_limit(env))
     }
 
     pub fn spent_this_epoch(env: Env, user: Address, token: Address) -> i128 {
@@ -322,10 +253,61 @@ impl Paymaster {
             .unwrap_or(0)
     }
 
-    pub fn deposit(env: Env, sponsor: Address, token: Address, amount: i128) -> i128 {
+    /// Allowlist a `(contract, function_name)` target that `sponsor` is
+    /// permitted to sponsor invocations for. Owner-only.
+    pub fn set_allowed_target(
+        env: Env,
+        sponsor: Address,
+        contract: Address,
+        function_name: Symbol,
+    ) -> Result<(), PaymasterError> {
+        let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
+        owner.require_auth();
+        env.storage().persistent().set(
+            &DataKey::AllowedTarget(sponsor, contract, function_name),
+            &true,
+        );
+        Ok(())
+    }
+
+    /// Remove a previously allowlisted `(contract, function_name)` target for
+    /// `sponsor`. Owner-only.
+    pub fn remove_allowed_target(
+        env: Env,
+        sponsor: Address,
+        contract: Address,
+        function_name: Symbol,
+    ) -> Result<(), PaymasterError> {
+        let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
+        owner.require_auth();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::AllowedTarget(sponsor, contract, function_name));
+        Ok(())
+    }
+
+    /// Returns whether `sponsor` is allowlisted to sponsor `(contract, function_name)`.
+    pub fn is_allowed_target(
+        env: Env,
+        sponsor: Address,
+        contract: Address,
+        function_name: Symbol,
+    ) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AllowedTarget(sponsor, contract, function_name))
+            .unwrap_or(false)
+    }
+
+    pub fn deposit(
+        env: Env,
+        sponsor: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<i128, PaymasterError> {
         sponsor.require_auth();
         if amount <= 0 {
-            panic!("invalid amount");
+            return Err(PaymasterError::InvalidAmount);
         }
 
         let token_client = token::Client::new(&env, &token);
@@ -333,12 +315,30 @@ impl Paymaster {
 
         let key = DataKey::Deposit(sponsor.clone(), token.clone());
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let updated = current + amount;
+        let updated = current
+            .checked_add(amount)
+            .ok_or(PaymasterError::Overflow)?;
         env.storage().persistent().set(&key, &updated);
 
-        updated
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "paymaster"),
+            Symbol::new(&env, "deposit"),
+            &sponsor,
+            (token, amount, updated),
+        );
+
+        Ok(updated)
     }
 
+    /// Sponsor an invocation of `function_name` on `contract` on behalf of `user`.
+    ///
+    /// User consent: the `user` whose per-epoch allowance is consumed must
+    /// authorize this call (`user.require_auth()`), so a sponsor cannot spend
+    /// a user's allowance without the user's explicit consent. The sponsor
+    /// must also authorize the call (`sponsor.require_auth()`), and the
+    /// `(contract, function_name)` target must be allowlisted for the sponsor
+    /// via `set_allowed_target`.
     pub fn sponsor_invocation(
         env: Env,
         sponsor: Address,
@@ -349,9 +349,23 @@ impl Paymaster {
         max_fee: i128,
     ) -> Result<i128, PaymasterError> {
         sponsor.require_auth();
+        user.require_auth();
 
         if max_fee <= 0 {
             return Err(PaymasterError::InvalidAmount);
+        }
+
+        let allowed: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AllowedTarget(
+                sponsor.clone(),
+                contract,
+                function_name,
+            ))
+            .unwrap_or(false);
+        if !allowed {
+            return Err(PaymasterError::TargetNotAllowed);
         }
 
         let deposit_key = DataKey::Deposit(sponsor.clone(), token.clone());
@@ -363,52 +377,365 @@ impl Paymaster {
         let epoch = Self::current_epoch(env.clone());
         let spent_key = DataKey::Spent(user.clone(), token.clone(), epoch);
         let spent: i128 = env.storage().persistent().get(&spent_key).unwrap_or(0);
-        let limit: i128 = env
+
+        let unlimited: bool = env
             .storage()
             .persistent()
-            .get(&DataKey::SpendLimit(user.clone(), token.clone()))
-            .unwrap_or(0);
+            .get(&DataKey::Unlimited(user.clone(), token.clone()))
+            .unwrap_or(false);
 
-        if limit > 0 && spent + max_fee > limit {
-            return Err(PaymasterError::SpendLimitExceeded);
+        if !unlimited {
+            let limit: i128 = Self::spend_limit(env.clone(), user.clone(), token.clone());
+            if spent + max_fee > limit {
+                return Err(PaymasterError::SpendLimitExceeded);
+            }
         }
 
-        env.storage()
-            .persistent()
-            .set(&deposit_key, &(balance - max_fee));
-        env.storage()
-            .persistent()
-            .set(&spent_key, &(spent + max_fee));
+        let new_balance = balance
+            .checked_sub(max_fee)
+            .ok_or(PaymasterError::Underflow)?;
+        let new_spent = spent
+            .checked_add(max_fee)
+            .ok_or(PaymasterError::Overflow)?;
 
-        env.events().publish(
-            (symbol_short!("paymaster"), symbol_short!("sponsor")),
-            (
-                sponsor.clone(),
-                user.clone(),
-                contract.clone(),
-                function_name.clone(),
-                token.clone(),
-                max_fee,
-                epoch,
-            ),
+        env.storage().persistent().set(&deposit_key, &new_balance);
+        env.storage().persistent().set(&spent_key, &new_spent);
+
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "paymaster"),
+            Symbol::new(&env, "sponsor"),
+            &user,
+            (sponsor, token, max_fee, epoch),
         );
 
         Ok(max_fee)
     }
 
-    pub fn withdraw(env: Env, token: Address, amount: i128) -> i128 {
-        let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
-        owner.require_auth();
+    /// Withdraws `amount` of `token` from `sponsor`'s recorded deposit balance.
+    ///
+    /// Only the sponsor themselves may withdraw, and only up to the balance
+    /// tracked in `DataKey::Deposit(sponsor, token)`. The owner has no path to
+    /// withdraw sponsor deposits.
+    pub fn withdraw(
+        env: Env,
+        sponsor: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<i128, PaymasterError> {
+        sponsor.require_auth();
 
         if amount <= 0 {
-            panic!("invalid amount");
+            return Err(PaymasterError::InvalidAmount);
         }
 
-        let token_client = token::Client::new(&env, &token);
-        token_client.transfer(&env.current_contract_address(), &owner, &amount);
+        let key = DataKey::Deposit(sponsor.clone(), token.clone());
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if amount > balance {
+            return Err(PaymasterError::InsufficientDeposit);
+        }
 
-        amount
+        let updated = balance
+            .checked_sub(amount)
+            .ok_or(PaymasterError::Underflow)?;
+        env.storage().persistent().set(&key, &updated);
+
+        let token_client = token::Client::new(&env, &token);
+        token_client.transfer(&env.current_contract_address(), &sponsor, &amount);
+
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "paymaster"),
+            Symbol::new(&env, "withdraw"),
+            &sponsor,
+            (token, amount, updated),
+        );
+
+        Ok(updated)
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Events};
+    use soroban_sdk::{vec, Env, IntoVal, String, Symbol, Val};
+
+    fn setup() -> (Env, PaymasterClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, Paymaster);
+        let client = PaymasterClient::new(&env, &contract_id);
+        let owner = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = env.register_stellar_asset_contract(token_admin);
+        client.initialize(&owner, &100);
+        (env, client, owner, token_id)
+    }
+
+    #[test]
+    fn unset_limit_uses_non_zero_default() {
+        let (env, client, _owner, token) = setup();
+        let user = Address::generate(&env);
+        assert_eq!(client.spend_limit(&user, &token), DEFAULT_SPEND_LIMIT);
+        assert!(client.spend_limit(&user, &token) > 0);
+    }
+
+    #[test]
+    fn unset_limit_does_not_allow_unlimited_spend() {
+        let (env, client, _owner, token) = setup();
+        let sponsor = Address::generate(&env);
+        let user = Address::generate(&env);
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        token_client.mint(&sponsor, &(DEFAULT_SPEND_LIMIT * 2));
+        client.deposit(&sponsor, &token, &(DEFAULT_SPEND_LIMIT * 2));
+
+        let res = client.try_sponsor_invocation(
+            &sponsor,
+            &user,
+            &Address::generate(&env),
+            &Symbol::new(&env, "fn"),
+            &token,
+            &(DEFAULT_SPEND_LIMIT + 1),
+        );
+        assert_eq!(res, Err(Ok(PaymasterError::SpendLimitExceeded)));
+    }
+
+    #[test]
+    fn zero_limit_does_not_mean_unlimited() {
+        let (env, client, _owner, token) = setup();
+        let sponsor = Address::generate(&env);
+        let user = Address::generate(&env);
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        token_client.mint(&sponsor, &1000);
+        client.deposit(&sponsor, &token, &1000);
+        client.set_spend_limit(&user, &token, &0);
+
+        let res = client.try_sponsor_invocation(
+            &sponsor,
+            &user,
+            &Address::generate(&env),
+            &Symbol::new(&env, "fn"),
+            &token,
+            &1,
+        );
+        assert_eq!(res, Err(Ok(PaymasterError::SpendLimitExceeded)));
+    }
+
+    #[test]
+    fn unlimited_flag_allows_spend() {
+        let (env, client, _owner, token) = setup();
+        let sponsor = Address::generate(&env);
+        let user = Address::generate(&env);
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        token_client.mint(&sponsor, &(DEFAULT_SPEND_LIMIT * 2));
+        client.deposit(&sponsor, &token, &(DEFAULT_SPEND_LIMIT * 2));
+        client.set_unlimited(&user, &token, &true);
+
+        let fee = client.sponsor_invocation(
+            &sponsor,
+            &user,
+            &Address::generate(&env),
+            &Symbol::new(&env, "fn"),
+            &token,
+            &(DEFAULT_SPEND_LIMIT + 1),
+        );
+        assert_eq!(fee, DEFAULT_SPEND_LIMIT + 1);
+    }
+
+    #[test]
+    fn zero_epoch_length_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, Paymaster);
+        let client = PaymasterClient::new(&env, &contract_id);
+        let owner = Address::generate(&env);
+        let res = client.try_initialize(&owner, &0);
+        assert_eq!(res, Err(Ok(PaymasterError::InvalidEpochLength)));
+    }
+
+    #[test]
+    fn set_epoch_length_rejects_zero_and_out_of_range() {
+        let (env, client, _owner, _token) = setup();
+        assert_eq!(
+            client.try_set_epoch_length(&0),
+            Err(Ok(PaymasterError::InvalidEpochLength))
+        );
+        assert_eq!(
+            client.try_set_epoch_length(&(MAX_EPOCH_LENGTH + 1)),
+            Err(Ok(PaymasterError::InvalidEpochLength))
+        );
+        client.set_epoch_length(&50);
+        assert_eq!(client.epoch_length(), 50);
+    }
+
+    #[test]
+    fn deposit_emits_event() {
+        let (env, client, _owner, token) = setup();
+        let sponsor = Address::generate(&env);
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        token_client.mint(&sponsor, &1000);
+        client.deposit(&sponsor, &token, &1000);
+
+        let events = env.events().all();
+        let last = events.last().unwrap();
+        assert_eq!(
+            last.1,
+            vec![
+                &env,
+                Symbol::new(&env, "paymaster").into_val(&env),
+                Symbol::new(&env, "deposit").into_val(&env),
+            ]
+        );
+        let payload: Val = (token, 1000i128, 1000i128).into_val(&env);
+        assert_eq!(last.2, payload);
+    }
+
+    #[test]
+    fn withdraw_emits_event() {
+        let (env, client, _owner, token) = setup();
+        let sponsor = Address::generate(&env);
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        token_client.mint(&sponsor, &1000);
+        client.deposit(&sponsor, &token, &1000);
+        let remaining = client.withdraw(&sponsor, &token, &500);
+        assert_eq!(remaining, 500);
+
+        let events = env.events().all();
+        let last = events.last().unwrap();
+        assert_eq!(
+            last.1,
+            vec![
+                &env,
+                Symbol::new(&env, "paymaster").into_val(&env),
+                Symbol::new(&env, "withdraw").into_val(&env),
+            ]
+        );
+        let payload: Val = (token, 500i128, 500i128).into_val(&env);
+        assert_eq!(last.2, payload);
+    }
+
+    #[test]
+    fn sponsor_can_withdraw_up_to_balance() {
+        let (env, client, _owner, token) = setup();
+        let sponsor = Address::generate(&env);
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        token_client.mint(&sponsor, &1000);
+        client.deposit(&sponsor, &token, &1000);
+
+        let remaining = client.withdraw(&sponsor, &token, &400);
+        assert_eq!(remaining, 600);
+        assert_eq!(client.deposit_balance(&sponsor, &token), 600);
+        assert_eq!(token::Client::new(&env, &token).balance(&sponsor), 400);
+
+        // Withdrawing more than the recorded balance is rejected.
+        let res = client.try_withdraw(&sponsor, &token, &601);
+        assert_eq!(res, Err(Ok(PaymasterError::InsufficientDeposit)));
+        assert_eq!(client.deposit_balance(&sponsor, &token), 600);
+
+        // Withdrawing the remainder succeeds.
+        let remaining = client.withdraw(&sponsor, &token, &600);
+        assert_eq!(remaining, 0);
+        assert_eq!(client.deposit_balance(&sponsor, &token), 0);
+        assert_eq!(token::Client::new(&env, &token).balance(&sponsor), 1000);
+    }
+
+    #[test]
+    fn owner_cannot_withdraw_sponsor_balances() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, Paymaster);
+        let client = PaymasterClient::new(&env, &contract_id);
+        let owner = Address::generate(&env);
+        let sponsor = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract(token_admin);
+        client.initialize(&owner, &100);
+
+        env.mock_all_auths();
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        token_client.mint(&sponsor, &1000);
+        client.deposit(&sponsor, &token, &1000);
+
+        // Without the sponsor's authorization, the owner cannot withdraw the
+        // sponsor's deposit.
+        env.set_auths(&[]);
+        let res = client.try_withdraw(&sponsor, &token, &1000);
+        assert!(res.is_err());
+        assert_eq!(client.deposit_balance(&sponsor, &token), 1000);
+        assert_eq!(
+            token::Client::new(&env, &token).balance(&contract_id),
+            1000
+        );
+    }
+
+    #[test]
+    fn accounting_invariant_contract_balance_covers_deposits() {
+        let (env, client, _owner, token) = setup();
+        let contract_id = client.address.clone();
+        let token_client = token::StellarAssetClient::new(&env, &token);
+        let token_view = token::Client::new(&env, &token);
+
+        let sponsor_a = Address::generate(&env);
+        let sponsor_b = Address::generate(&env);
+        let user = Address::generate(&env);
+
+        token_client.mint(&sponsor_a, &1000);
+        token_client.mint(&sponsor_b, &500);
+        client.deposit(&sponsor_a, &token, &1000);
+        client.deposit(&sponsor_b, &token, &500);
+
+        let target = Address::generate(&env);
+        let fn_name = Symbol::new(&env, "fn");
+        client.set_allowed_target(&sponsor_a, &target, &fn_name);
+        client.sponsor_invocation(&sponsor_a, &user, &target, &fn_name, &token, &100);
+
+        client.withdraw(&sponsor_b, &token, &200);
+
+        let total_deposits =
+            client.deposit_balance(&sponsor_a, &token) + client.deposit_balance(&sponsor_b, &token);
+        assert_eq!(total_deposits, 1200);
+        assert!(token_view.balance(&contract_id) >= total_deposits);
+    }
+
+    #[test]
+    fn set_spend_limit_emits_event() {
+        let (env, client, _owner, token) = setup();
+        let user = Address::generate(&env);
+        client.set_spend_limit(&user, &token, &250);
+
+        let events = env.events().all();
+        let last = events.last().unwrap();
+        assert_eq!(
+            last.1,
+            vec![
+                &env,
+                Symbol::new(&env, "paymaster").into_val(&env),
+                Symbol::new(&env, "set_limit").into_val(&env),
+            ]
+        );
+        let payload: Val = (token, 250i128).into_val(&env);
+        assert_eq!(last.2, payload);
+    }
+
+    #[test]
+    fn set_epoch_length_emits_event() {
+        let (env, client, _owner, _token) = setup();
+        client.set_epoch_length(&200);
+
+        let events = env.events().all();
+        let last = events.last().unwrap();
+        assert_eq!(
+            last.1,
+            vec![
+                &env,
+                Symbol::new(&env, "paymaster").into_val(&env),
+                Symbol::new(&env, "set_epoch_length").into_val(&env),
+            ]
+        );
+        let payload: Val = (200u32,).into_val(&env);
+        assert_eq!(last.2, payload);
+    }
+}
+
+#[cfg(test)]
 mod test;

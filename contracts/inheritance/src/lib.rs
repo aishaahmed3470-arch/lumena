@@ -32,8 +32,16 @@ pub enum Error {
 #[contract]
 pub struct InheritanceVault;
 
+/// Semantic version of this contract, kept in sync with `Cargo.toml`.
+pub const CONTRACT_VERSION: u32 = 1;
+
 #[contractimpl]
 impl InheritanceVault {
+    /// Returns the contract version.
+    pub fn version(_env: Env) -> u32 {
+        CONTRACT_VERSION
+    }
+
     /// Initialize the vault with an owner, a beneficiary and a dormancy period (in seconds).
     pub fn initialize(
         env: Env,
@@ -359,6 +367,66 @@ mod test {
 
         let result = client.try_claim();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_claim_boundary_deadline_and_deadline_plus_one() {
+        let (env, client, _owner, beneficiary) = setup();
+
+        // t == deadline (last_heartbeat + dormancy_period): still active.
+        env.ledger().with_mut(|li| li.timestamp = 1000);
+        assert!(!client.is_claimable());
+        assert_eq!(
+            client.try_claim(),
+            Err(Ok(Error::HeartbeatActive))
+        );
+        assert!(!client.is_claimed());
+
+        // t == deadline + 1: claim succeeds.
+        env.ledger().with_mut(|li| li.timestamp = 1001);
+        assert!(client.is_claimable());
+        assert_eq!(client.claim(), beneficiary);
+        assert!(client.is_claimed());
+    }
+
+    #[test]
+    fn test_claim_boundary_after_heartbeat() {
+        let (env, client, _owner, _beneficiary) = setup();
+
+        env.ledger().with_mut(|li| li.timestamp = 500);
+        client.heartbeat();
+
+        // deadline = 500 + 1000 = 1500.
+        env.ledger().with_mut(|li| li.timestamp = 1500);
+        assert!(!client.is_claimable());
+        assert_eq!(client.try_claim(), Err(Ok(Error::HeartbeatActive)));
+
+        env.ledger().with_mut(|li| li.timestamp = 1501);
+        assert!(client.is_claimable());
+        assert!(client.claim().is_ok());
+    }
+
+    #[test]
+    fn test_double_claim_rejected_with_already_claimed() {
+        let (env, client, _owner, beneficiary) = setup();
+
+        env.ledger().with_mut(|li| li.timestamp = 1001);
+        assert_eq!(client.claim(), beneficiary);
+
+        // Second claim attempt is rejected.
+        assert_eq!(client.try_claim(), Err(Ok(Error::AlreadyClaimed)));
+        assert!(client.is_claimed());
+        assert_eq!(client.get_owner(), beneficiary);
+    }
+
+    #[test]
+    fn test_heartbeat_after_claim_rejected() {
+        let (env, client, _owner, _beneficiary) = setup();
+
+        env.ledger().with_mut(|li| li.timestamp = 1001);
+        client.claim();
+
+        assert_eq!(client.try_heartbeat(), Err(Ok(Error::AlreadyClaimed)));
     }
 
     #[test]

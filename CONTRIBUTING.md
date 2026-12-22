@@ -19,6 +19,7 @@ Please take a moment to review this guide before submitting issues or pull reque
 9. [Recommended Pre-PR Command (`pnpm check`)](#recommended-pre-pr-command-pnpm-check)
 10. [Commit Message Guidelines](#commit-message-guidelines)
 11. [Pull Request & Review Process](#pull-request--review-process)
+12. [Contract README Template](#contract-readme-template)
 
 ---
 
@@ -285,6 +286,12 @@ Running `pnpm check` locally ensures your PR will pass our continuous integratio
 
 We enforce the [Conventional Commits](https://www.conventionalcommits.org/) specification for all commits.
 
+> **Enforced automatically**: Commit messages are validated by [commitlint](https://commitlint.js.org/) via the Husky `commit-msg` hook (`.husky/commit-msg`). Commits that do not match the format below are rejected locally. To validate a message manually, run:
+>
+> ```bash
+> pnpm commitlint
+> ```
+
 ### Format
 
 ```text
@@ -308,6 +315,25 @@ We enforce the [Conventional Commits](https://www.conventionalcommits.org/) spec
 - **`ci`**: Changes to CI configuration files and scripts (GitHub Actions).
 - **`chore`**: Maintenance tasks, tooling updates, or miscellaneous tasks.
 
+The types listed above are the **only allowed values**; commitlint will reject any other type.
+
+### Scopes
+
+When a scope is provided, it must be one of the following allowed values:
+
+- **`core`**: `@lumen/core` package.
+- **`server`**: `@lumen/server` package.
+- **`web-sdk`**: `@lumen/web-sdk` package.
+- **`react`**: `@lumen/react` package.
+- **`cli`**: `@lumen/cli` package.
+- **`types`**: Shared type definitions.
+- **`docs`**: Documentation.
+- **`ci`**: CI configuration and workflows.
+- **`deps`**: Dependency updates.
+- **`release`**: Release and versioning changes.
+
+The scope is optional, but if present it must match one of the values above.
+
 ### Examples
 
 ```text
@@ -322,6 +348,28 @@ Closes #112
 
 ```text
 docs(web-sdk): add pagination examples for getTransactions query
+```
+
+### PR Title Conventions
+
+Pull request titles must follow the same `<type>(<scope>): <summary>` format as commit messages. PR titles are validated by the `pr-title` GitHub Action (`.github/workflows/pr-title.yml`), which runs on every pull request and **fails the check if the title does not conform**. Since PRs are squash-merged, the PR title becomes the final commit message on `main`.
+
+**Valid titles:**
+
+```text
+feat(core): add soroban event filter by topic wildcard
+fix(server): resolve race condition in block polling loop
+docs: update contributing guide
+ci(deps): bump actions/checkout to v4
+```
+
+**Invalid titles (will fail the check):**
+
+```text
+Add new feature                  # missing type and scope
+feature(core): add filter        # "feature" is not an allowed type
+feat(unknown): add filter        # "unknown" is not an allowed scope
+feat(core) add filter            # missing colon
 ```
 
 ---
@@ -348,3 +396,43 @@ docs(web-sdk): add pagination examples for getTransactions query
    - Ensure all automated GitHub Actions checks pass.
    - Address any review comments or requested changes promptly.
    - Once approved and checks are green, maintainers will squash and merge your contribution.
+
+---
+
+## Contract README Template
+
+Every contract crate under `contracts/*` must include a `README.md` documenting its public interface and authorization model. See the existing `contracts/*/README.md` files for real examples.
+
+New contract crates must follow this structure:
+
+```markdown
+# <Contract Name>
+
+## Purpose
+Brief description of what the contract does and its role in the protocol.
+
+## Entrypoints
+
+| Function | Auth / Role | Description |
+| --- | --- | --- |
+| `initialize(...)` | Admin | One-time setup of contract state. |
+| `...` | ... | ... |
+
+## Storage Keys
+List the storage keys (and their `DataKey` variants / TTL strategy) used by the contract.
+
+## Events
+Describe the events emitted by the contract, including topics and payload fields.
+
+## Errors
+List the contract error codes (e.g. `ContractError` variants) and when they are returned.
+
+## Security Notes
+Document trust assumptions, privileged roles, upgrade/admin controls, and any known limitations.
+```
+
+Guidelines:
+- Keep the entrypoints table exhaustive — every public contract function must appear with its required auth/role.
+- Document all persistent, instance, and temporary storage keys.
+- Note any admin-only or upgrade paths explicitly under **Security Notes**.
+- Update the README whenever entrypoints, storage layout, events, or errors change.

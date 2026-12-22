@@ -7,7 +7,10 @@ dist/
 .DS_Store
 playwright-report/
 test-results/
+.stryker-tmp/
+reports/mutation/
 e2e-config.json
 
 # Rust / Soroban
 target/
+benchmark-results.json

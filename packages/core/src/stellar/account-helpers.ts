@@ -24,6 +24,59 @@ export async function changeTrust(opts: TrustlineOpts): Promise<{ hash: string }
   return { hash: result.hash };
 }
 
+export type EnsureTrustlineResult =
+  | { status: "not-required" }
+  | { status: "existing"; authorized: boolean }
+  | { status: "created"; authorized: boolean; hash: string };
+
+/**
+ * Set up the signer's own trustline before receiving a payment. Existing
+ * lines are never changed. An unauthorized line still needs issuer approval.
+ * Throws on invalid limits or network/transaction failure. No payment is submitted.
+ */
+export async function ensurePaymentTrustline(opts: TrustlineOpts): Promise<EnsureTrustlineResult> {
+  const { client, sourceKeypair, asset, limit } = opts;
+  const address = sourceKeypair.publicKey();
+  if (asset.isNative() || asset.getIssuer() === address) return { status: "not-required" };
+
+  if (limit !== undefined) {
+    if (limit.trim() !== limit || !/^\d{1,12}(?:\.\d{1,7})?$/.test(limit)) {
+      throw new Error("Trustline limit must be a positive Stellar amount");
+    }
+    const [whole = "", fraction = ""] = limit.split(".");
+    const stroops = BigInt(whole + fraction.padEnd(7, "0"));
+    if (stroops === 0n || stroops > 9223372036854775807n) {
+      throw new Error("Trustline limit is outside the positive Stellar amount range");
+    }
+  }
+
+  const findLine = (account: Awaited<ReturnType<typeof client.horizon.loadAccount>>) =>
+    account.balances.find((balance) =>
+      "asset_code" in balance && "asset_issuer" in balance
+      && balance.asset_code === asset.getCode() && balance.asset_issuer === asset.getIssuer(),
+    );
+  const account = await client.horizon.loadAccount(address);
+  const existing = findLine(account);
+  if (existing) {
+    return { status: "existing", authorized: "is_authorized" in existing && existing.is_authorized === true };
+  }
+
+  const tx = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: client.networkPassphrase,
+  }).addOperation(Operation.changeTrust({ asset, limit })).setTimeout(180).build();
+  tx.sign(sourceKeypair);
+  const result = await client.horizon.submitTransaction(tx);
+  if (!result.successful) throw new Error("Trustline setup transaction failed");
+  const created = findLine(await client.horizon.loadAccount(address));
+  if (!created) throw new Error("Submitted trustline is not visible in Horizon");
+  return {
+    status: "created",
+    authorized: "is_authorized" in created && created.is_authorized === true,
+    hash: result.hash,
+  };
+}
+
 export interface CreateClaimableBalanceOpts {
   client: StellarClient;
   sourceKeypair: Keypair;
@@ -142,4 +195,80 @@ export async function mergeAccount(opts: MergeAccountOpts): Promise<{ hash: stri
   tx.sign(sourceKeypair);
   const result = await client.horizon.submitTransaction(tx);
   return { hash: result.hash };
+}
+
+export interface SequenceRefreshResult {
+  publicKey: string;
+  sequence: string;
+}
+
+/**
+ * Refresh the current sequence number for an account from Horizon.
+ */
+export async function refreshAccountSequence(opts: {
+  client: StellarClient;
+  publicKey: string;
+}): Promise<SequenceRefreshResult> {
+  const { client, publicKey } = opts;
+  if (!publicKey || typeof publicKey !== "string") {
+    throw new Error("refreshAccountSequence: publicKey is required");
+  }
+  const account = await client.horizon.loadAccount(publicKey);
+  return { publicKey, sequence: account.sequenceNumber() };
+}
+
+export interface StaleSequenceRecoveryOpts {
+  client: StellarClient;
+  sourceKeypair: Keypair;
+  /** Builds a transaction from the given account sequence. */
+  buildTx: (sequence: string) => Promise<import("@stellar/stellar-sdk").Transaction> | import("@stellar/stellar-sdk").Transaction;
+  /** Maximum number of recovery attempts after a tx_bad_seq failure. Defaults to 2. */
+  maxRetries?: number;
+}
+
+export interface StaleSequenceRecoveryResult {
+  hash: string;
+  attempts: number;
+  sequence: string;
+}
+
+function isBadSequenceError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /tx_bad_seq|bad_seq/i.test(msg);
+}
+
+/**
+ * Submit a transaction and, if Horizon reports tx_bad_seq, refresh the account
+ * sequence and rebuild/resubmit up to `maxRetries` times.
+ */
+export async function submitWithStaleSequenceRecovery(
+  opts: StaleSequenceRecoveryOpts,
+): Promise<StaleSequenceRecoveryResult> {
+  const { client, sourceKeypair, buildTx } = opts;
+  const maxRetries = opts.maxRetries ?? 2;
+  if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+    throw new Error("submitWithStaleSequenceRecovery: maxRetries must be a non-negative integer");
+  }
+
+  let attempts = 0;
+  let sequence = (await client.horizon.loadAccount(sourceKeypair.publicKey())).sequenceNumber();
+
+  for (;;) {
+    attempts += 1;
+    const tx = await buildTx(sequence);
+    tx.sign(sourceKeypair);
+    try {
+      const result = await client.horizon.submitTransaction(tx);
+      return { hash: result.hash, attempts, sequence };
+    } catch (err) {
+      if (!isBadSequenceError(err) || attempts > maxRetries) {
+        throw err;
+      }
+      const refreshed = await refreshAccountSequence({
+        client,
+        publicKey: sourceKeypair.publicKey(),
+      });
+      sequence = refreshed.sequence;
+    }
+  }
 }

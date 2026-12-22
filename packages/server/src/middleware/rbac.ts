@@ -34,7 +34,10 @@ export type PermissionAction =
   | 'read'
   | 'policy:update'
   | 'webhooks:update'
+  | 'webhooks:replay'
   | 'wallets:read'
+  | 'wallets:update'
+  | 'audit:read'
   | 'admin';
 
 const VALID_ROLES: Role[] = ['admin', 'operator', 'auditor'];
@@ -44,9 +47,18 @@ const VALID_ROLES: Role[] = ['admin', 'operator', 'auditor'];
  * Least-privilege by default — anything not listed is denied.
  */
 export const ROLE_PERMISSIONS: Record<Role, PermissionAction[]> = {
-  auditor: ['read', 'wallets:read'],
-  operator: ['read', 'wallets:read', 'policy:update'],
-  admin: ['read', 'wallets:read', 'policy:update', 'webhooks:update', 'admin'],
+  auditor: ['read', 'wallets:read', 'audit:read'],
+  operator: ['read', 'wallets:read', 'wallets:update', 'policy:update', 'audit:read'],
+  admin: [
+    'read',
+    'wallets:read',
+    'wallets:update',
+    'policy:update',
+    'webhooks:update',
+    'webhooks:replay',
+    'admin',
+    'audit:read',
+  ],
 };
 
 /**
@@ -68,7 +80,18 @@ export function resolveAction(method: string, path: string): PermissionAction {
   }
 
   if (normalizedPath.startsWith('/webhooks')) {
+    // DLQ replay is a privileged, side-effecting operation (re-signs and
+    // re-delivers a webhook), so it is restricted to admins.
+    if (upperMethod === 'POST' && /^\/webhooks\/dlq\/[^/]+\/replay$/.test(normalizedPath)) {
+      return 'webhooks:replay';
+    }
     return 'webhooks:update';
+  }
+
+  if (normalizedPath.startsWith('/wallets')) {
+    // Wallet metadata edits (label, tags, metadata) are allowed for
+    // operators and admins.
+    return 'wallets:update';
   }
 
   // Any other mutating route requires full admin access.
@@ -186,6 +209,45 @@ export function parseClaims(req: Request): AuthClaims | null {
   }
 
   return { ...payload, sub, role: role as Role };
+}
+
+/**
+ * Base64url-encode a string into a JWT segment.
+ */
+function base64UrlEncode(input: string): string {
+  return Buffer.from(input, 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+/**
+ * Mint an HS256 JWT carrying the given role claims.
+ *
+ * This is the counterpart of {@link parseClaims}: it is used by tests and by
+ * tooling that needs to authenticate against the admin API.
+ */
+export function signRoleToken(
+  claims: { sub: string; role: Role } & Record<string, unknown>,
+  secret: string,
+  expiresInSeconds = 3600,
+): string {
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const header = { alg: 'HS256', typ: 'JWT' };
+  const payload = { ...claims, iat: issuedAt, exp: issuedAt + expiresInSeconds };
+
+  const headerB64 = base64UrlEncode(JSON.stringify(header));
+  const payloadB64 = base64UrlEncode(JSON.stringify(payload));
+  const signature = crypto
+    .createHmac('sha256', secret)
+    .update(`${headerB64}.${payloadB64}`)
+    .digest('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+
+  return `${headerB64}.${payloadB64}.${signature}`;
 }
 
 /**

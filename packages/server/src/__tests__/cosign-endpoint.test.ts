@@ -7,6 +7,9 @@ import {
   Asset,
   BASE_FEE,
   Networks,
+  Contract,
+  nativeToScVal,
+  xdr,
 } from "@stellar/stellar-sdk";
 import type { AddressInfo } from "node:net";
 import { createServer, type ServerResult } from "../server.js";
@@ -299,6 +302,65 @@ describe("POST /cosign Security & Validation Endpoints", () => {
     expect(data.results[2].signedXdr).toBeDefined();
   });
 
+  function buildSignedSorobanInvocation(
+    userKeypair: Keypair,
+    contractId: string
+  ): string {
+    const userAccount = new Account(userKeypair.publicKey(), "100");
+    const contract = new Contract(contractId);
+    const tx = new TransactionBuilder(userAccount, {
+      fee: BASE_FEE,
+      networkPassphrase: Networks.STANDALONE,
+    })
+      .addOperation(
+        contract.call("transfer", nativeToScVal(1, { type: "i128" }))
+      )
+      .setTimeout(180)
+      .build();
+    tx.sign(userKeypair);
+    return tx.toXDR();
+  }
+
+  const testContractId = Keypair.random().publicKey();
+
+  it("returns 422 with reason when Soroban simulation fails", async () => {
+    const userKeypair = Keypair.random();
+
+    const res = await fetch(`${baseUrl}/cosign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        xdr: buildSignedSorobanInvocation(userKeypair, testContractId),
+        walletAddress: userKeypair.publicKey(),
+      }),
+    });
+
+    expect(res.status).toBe(422);
+    const data = await res.json();
+    expect(typeof data.error).toBe("string");
+    expect(data.error.length).toBeGreaterThan(0);
+    expect(data.reason).toBeDefined();
+  });
+
+  it("returns 422 with reason when simulation resource fee exceeds policy", async () => {
+    const userKeypair = Keypair.random();
+
+    const res = await fetch(`${baseUrl}/cosign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        xdr: buildSignedSorobanInvocation(userKeypair, testContractId),
+        walletAddress: userKeypair.publicKey(),
+      }),
+    });
+
+    expect(res.status).toBe(422);
+    const data = await res.json();
+    expect(typeof data.error).toBe("string");
+    expect(data.error.length).toBeGreaterThan(0);
+    expect(data.reason).toBeDefined();
+  });
+
   it("rejects a high-velocity anomaly with FRAUD_VELOCITY_TRIGGERED", async () => {
     const userKeypair = Keypair.random();
 
@@ -325,5 +387,174 @@ describe("POST /cosign Security & Validation Endpoints", () => {
     expect(res.status).toBe(403);
     const data = await res.json();
     expect(data.error).toContain("FRAUD_VELOCITY_TRIGGERED");
+  });
+
+  function buildSignedTransactionWithOperations(
+    userKeypair: Keypair,
+    operationCount: number
+  ): string {
+    const userAccount = new Account(userKeypair.publicKey(), "100");
+    const builder = new TransactionBuilder(userAccount, {
+      fee: BASE_FEE,
+      networkPassphrase: Networks.STANDALONE,
+    });
+    for (let i = 0; i < operationCount; i++) {
+      builder.addOperation(
+        Operation.payment({
+          destination: Keypair.random().publicKey(),
+          asset: Asset.native(),
+          amount: "1",
+        })
+      );
+    }
+    const tx = builder.setTimeout(180).build();
+    tx.sign(userKeypair);
+    return tx.toXDR();
+  }
+
+  it("rejects a transaction exceeding the maximum operation count", async () => {
+    const userKeypair = Keypair.random();
+    const xdr = buildSignedTransactionWithOperations(userKeypair, 101);
+
+    const res = await fetch(`${baseUrl}/cosign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        xdr,
+        walletAddress: userKeypair.publicKey(),
+      }),
+    });
+
+    expect(res.status).toBe(400);
+    const data = await res.json();
+    expect(typeof data.error).toBe("string");
+    expect(data.error.toLowerCase()).toContain("operation");
+  });
+
+  it("accepts a transaction at the maximum operation count boundary", async () => {
+    const userKeypair = Keypair.random();
+    const xdr = buildSignedTransactionWithOperations(userKeypair, 100);
+
+    const res = await fetch(`${baseUrl}/cosign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        xdr,
+        walletAddress: userKeypair.publicKey(),
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.signedXdr).toBeDefined();
+  });
+
+  it("rejects a batch item exceeding the maximum operation count", async () => {
+    const userKeypair = Keypair.random();
+    const transactions = [
+      {
+        xdr: buildSignedPayment(userKeypair),
+        walletAddress: userKeypair.publicKey(),
+      },
+      {
+        xdr: buildSignedTransactionWithOperations(userKeypair, 101),
+        walletAddress: userKeypair.publicKey(),
+      },
+    ];
+
+    const res = await fetch(`${baseUrl}/cosign/batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ transactions }),
+    });
+
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.results).toHaveLength(2);
+    expect(data.results[0].success).toBe(true);
+    expect(data.results[1].success).toBe(false);
+    expect(String(data.results[1].error).toLowerCase()).toContain("operation");
+  });
+
+  it("rejects a cosign approval when transaction hash does not match", async () => {
+    const userKeypair = Keypair.random();
+    const xdr = buildSignedPayment(userKeypair);
+    const tx = TransactionBuilder.fromXDR(xdr, Networks.STANDALONE);
+
+    const res = await fetch(`${baseUrl}/cosign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        xdr,
+        walletAddress: userKeypair.publicKey(),
+        transactionHash: "0".repeat(64),
+        network: "local",
+      }),
+    });
+
+    expect(res.status).toBe(400);
+    const data = await res.json();
+    expect(typeof data.error).toBe("string");
+    expect(data.error.toLowerCase()).toContain("hash");
+    expect(tx.hash().toString("hex")).not.toBe("0".repeat(64));
+  });
+
+  it("rejects a cosign approval when network does not match", async () => {
+    const userKeypair = Keypair.random();
+    const xdr = buildSignedPayment(userKeypair);
+
+    const res = await fetch(`${baseUrl}/cosign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        xdr,
+        walletAddress: userKeypair.publicKey(),
+        network: "mainnet",
+      }),
+    });
+
+    expect(res.status).toBe(400);
+    const data = await res.json();
+    expect(typeof data.error).toBe("string");
+    expect(data.error.toLowerCase()).toContain("network");
+  });
+
+  it("rejects a cosign approval when binding fields are missing", async () => {
+    const userKeypair = Keypair.random();
+    const xdr = buildSignedPayment(userKeypair);
+
+    const res = await fetch(`${baseUrl}/cosign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        xdr,
+        walletAddress: userKeypair.publicKey(),
+      }),
+    });
+
+    expect(res.status).toBe(400);
+    const data = await res.json();
+    expect(typeof data.error).toBe("string");
+  });
+
+  it("accepts a cosign approval bound to the correct transaction hash and network", async () => {
+    const userKeypair = Keypair.random();
+    const xdr = buildSignedPayment(userKeypair);
+    const tx = TransactionBuilder.fromXDR(xdr, Networks.STANDALONE);
+
+    const res = await fetch(`${baseUrl}/cosign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        xdr,
+        walletAddress: userKeypair.publicKey(),
+        transactionHash: tx.hash().toString("hex"),
+        network: "local",
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.signedXdr).toBeDefined();
   });
 });

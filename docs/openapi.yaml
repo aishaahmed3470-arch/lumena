@@ -1,8 +1,22 @@
 openapi: 3.0.3
 info:
   title: Lumen Server API
-  description: API specification and documentation portal for @lumen/server co-signing, fee sponsorship, and policy engine services.
+  description: >
+    API specification and documentation portal for @lumen/server co-signing,
+    fee sponsorship, and policy engine services.
+
+    Cookie-authenticated sessions are protected against cross-site request
+    forgery. State-changing requests (POST, PUT, PATCH, DELETE) that
+    authenticate via a session cookie must present a valid CSRF token in the
+    `X-CSRF-Token` header and must originate from an allowed origin. The token
+    is issued by the server (for example via `GET /auth/csrf-token`) and is
+    bound to the caller's session. Requests are rejected with `403` when the
+    token is missing, malformed, or does not match the session, or when the
+    `Origin` (or, if absent, `Referer`) header is not in the configured
+    allowlist. Requests authenticated with an API key or bearer token are not
+    subject to these checks.
   version: 0.1.0
+=======
 servers:
   - url: http://localhost:3000
     description: Local development server
@@ -10,7 +24,9 @@ paths:
   /health:
     get:
       summary: Health Check
-      description: Returns the operational status of the server and the configured Stellar network.
+      description: >
+        Returns a minimal public health status. No internal details (hostnames,
+        versions, dependency errors) are exposed on this endpoint.
       responses:
         '200':
           description: Server is healthy
@@ -22,17 +38,72 @@ paths:
                   status:
                     type: string
                     example: ok
-                  network:
-                    type: string
-                    example: testnet
                 required:
                   - status
-                  - network
+  /health/details:
+    get:
+      summary: Detailed Health Check
+      description: >
+        Returns detailed dependency status (database, Horizon, etc.). Requires
+        admin authentication; unauthenticated callers receive 401.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Detailed health status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  dependencies:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name:
+                          type: string
+                          example: database
+                        status:
+                          type: string
+                          example: up
+                        latencyMs:
+                          type: integer
+                          nullable: true
+                          example: 3
+                      required:
+                        - name
+                        - status
+                  uptimeSeconds:
+                    type: integer
+                    example: 3600
+                  version:
+                    type: string
+                    example: 0.1.0
+                required:
+                  - status
+                  - dependencies
+        '401':
+          description: Missing or invalid admin credentials
+        '403':
+          description: Authenticated but not authorized for detailed health
   /cosign:
     post:
       summary: Cosign Transaction
-      description: Validates transaction operations against active policy rules and appends co-signer signature if approved.
+      description: >
+        Validates transaction operations against active policy rules and appends
+        co-signer signature if approved. The transaction must contain at most the
+        configured maximum number of operations (default 100, the Stellar protocol
+        limit); transactions exceeding the limit are rejected with 400 and
+        `max_operations_exceeded` before any policy evaluation or signing occurs.
+        On approval the response includes the transaction hash and network
+        passphrase the approval is bound to; approvals are only valid for that
+        exact transaction hash on that exact network.
       requestBody:
+=======
         required: true
         content:
           application/json:
@@ -47,6 +118,14 @@ paths:
                   type: string
                   description: Stellar public key address of the originating wallet.
                   example: GAD7654...
+                networkPassphrase:
+                  type: string
+                  description: >
+                    Optional network passphrase the approval should be bound to.
+                    When omitted the server's configured network passphrase is
+                    used. A mismatch with the server's configured network is
+                    rejected with 400 and `network_mismatch`.
+                  example: Public Global Stellar Network ; September 2015
               required:
                 - xdr
                 - walletAddress
@@ -61,17 +140,110 @@ paths:
                   signedXdr:
                     type: string
                     example: AAAAAG...
+                  transactionHash:
+                    type: string
+                    description: >
+                      Hex-encoded SHA-256 hash of the transaction the approval is
+                      bound to. Consumers must verify this matches the transaction
+                      they submitted.
+                    example: 7f3b...
+                  networkPassphrase:
+                    type: string
+                    description: >
+                      Network passphrase the approval is bound to. Approvals are
+                      not valid on any other network.
+                    example: Public Global Stellar Network ; September 2015
                 required:
                   - signedXdr
+                  - transactionHash
+                  - networkPassphrase
         '400':
-          description: Invalid request validation error
+          description: >
+            Invalid request validation error, including transactions that exceed
+            the maximum operation count (`max_operations_exceeded`), malformed
+            fee-bump envelopes, or a network passphrase mismatch
+            (`network_mismatch`).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    enum:
+                      - invalid_request
+                      - max_operations_exceeded
+                      - invalid_fee_bump
+                      - network_mismatch
+                    example: max_operations_exceeded
+                  reason:
+                    type: string
+                    description: Human-readable reason the request was rejected.
+                    example: Transaction contains 101 operations, exceeding the maximum of 100
+                required:
+                  - error
+                  - reason
         '403':
-          description: Transaction denied by policy rules
+          description: >
+            Transaction denied by policy rules, or the request failed CSRF /
+            Origin validation for a cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    description: >
+                      `policy_denied` when denied by policy rules;
+                      `csrf_token_invalid` or `origin_not_allowed` when CSRF or
+                      Origin validation fails.
+                    example: policy_denied
+                  reasonCode:
+                    $ref: '#/components/schemas/PolicyReasonCode'
+                  reason:
+                    type: string
+                    description: Human-readable reason the transaction was denied.
+                    example: Spend limit exceeded
+                required:
+                  - error
+                  - reason
+=======
+        '422':
+          description: >
+            Soroban simulation failed or exceeded the configured resource policy.
+            The transaction is not co-signed. The response body includes the
+            failure reason and, when available, the simulation summary.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    example: simulation_failed
+                  reason:
+                    type: string
+                    description: Human-readable reason the simulation was rejected.
+                    example: Resource fee 0.05 XLM exceeds policy limit 0.01 XLM
+                  simulation:
+                    $ref: '#/components/schemas/SimulationSummary'
+                required:
+                  - error
+                  - reason
   /fee-bump:
     post:
       summary: Wrap Fee-Bump Transaction
-      description: Wraps a transaction envelope in a FeeBumpTransaction signed by the fee sponsor account.
+      description: >
+        Wraps a transaction envelope in a FeeBumpTransaction signed by the fee
+        sponsor account. Inner and outer transaction invariants are validated
+        before wrapping: the inner transaction must be a regular (non-fee-bump)
+        transaction envelope, must not already be a fee-bump, must contain at
+        least one operation and no more than the configured maximum operation
+        count, and the outer fee-bump fee must be at least the inner transaction
+        fee. Violations are rejected with 400 and `invalid_fee_bump`.
       requestBody:
+=======
         required: true
         content:
           application/json:
@@ -95,13 +267,58 @@ paths:
                   feeBumpXdr:
                     type: string
                     example: AAAAAG...
+                  transactionHash:
+                    type: string
+                    description: Hex-encoded hash of the wrapped fee-bump transaction.
+                    example: 7f3b...
+                  innerTransactionHash:
+                    type: string
+                    description: Hex-encoded hash of the inner transaction.
+                    example: 9a1c...
+                  networkPassphrase:
+                    type: string
+                    description: Network passphrase the fee-bump envelope is valid for.
+                    example: Public Global Stellar Network ; September 2015
                 required:
                   - feeBumpXdr
+                  - transactionHash
+                  - innerTransactionHash
+                  - networkPassphrase
+        '400':
+          description: >
+            Invalid request or fee-bump invariant violation (e.g. inner envelope
+            is already a fee-bump, inner transaction has no operations, inner
+            transaction exceeds the maximum operation count, or the fee-bump fee
+            is lower than the inner transaction fee).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    enum:
+                      - invalid_request
+                      - invalid_fee_bump
+                      - max_operations_exceeded
+                    example: invalid_fee_bump
+                  reason:
+                    type: string
+                    description: Human-readable reason the fee-bump was rejected.
+                    example: Inner transaction is already a fee-bump transaction
+                required:
+                  - error
+                  - reason
   /fee-bump/submit:
     post:
       summary: Submit Fee-Bump Transaction
-      description: Wraps and immediately submits a transaction to the Stellar network using the fee sponsor account.
+      description: >
+        Wraps and immediately submits a transaction to the Stellar network using
+        the fee sponsor account. The same inner/outer fee-bump invariant checks
+        and maximum operation count enforcement as `/fee-bump` apply; violations
+        are rejected with 400 before submission.
       requestBody:
+=======
         required: true
         content:
           application/json:
@@ -128,7 +345,37 @@ paths:
                   successful:
                     type: boolean
                     example: true
+                  networkPassphrase:
+                    type: string
+                    description: Network passphrase the transaction was submitted to.
+                    example: Public Global Stellar Network ; September 2015
+                required:
+                  - hash
+                  - successful
+        '400':
+          description: >
+            Invalid request, fee-bump invariant violation, or transaction
+            exceeding the maximum operation count.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    enum:
+                      - invalid_request
+                      - invalid_fee_bump
+                      - max_operations_exceeded
+                    example: max_operations_exceeded
+                  reason:
+                    type: string
+                    example: Transaction contains 101 operations, exceeding the maximum of 100
+                required:
+                  - error
+                  - reason
   /wallets:
+=======
     get:
       summary: List Registered Wallets
       description: Returns all wallet addresses registered in the WalletRegistry. Protected by API key authentication. Supports pagination via limit and offset query parameters.
@@ -152,6 +399,13 @@ paths:
             minimum: 0
             default: 0
           description: Number of wallets to skip for pagination.
+        - name: tag
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Only return wallets carrying this tag.
+          example: treasury
       responses:
         '200':
           description: List of registered wallet addresses
@@ -175,7 +429,78 @@ paths:
                   - total
         '401':
           description: Missing or invalid API key
+  /wallets/{address}:
+    patch:
+      summary: Update Wallet Metadata
+      description: >
+        Updates operator-managed metadata for a registered wallet: label, tags and
+        free-form metadata. Size limits are enforced (label max 128 chars, max 20
+        tags of 64 chars each, metadata serialized max 4 KB). Requires admin RBAC.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
+        - name: address
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Stellar public key address of the wallet.
+          example: GAD7654...
+      requestBody:
+=======
+>>
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                label:
+                  type: string
+                  maxLength: 128
+                  description: Human-readable wallet label.
+                  example: Treasury hot wallet
+                tags:
+                  type: array
+                  maxItems: 20
+                  items:
+                    type: string
+                    maxLength: 64
+                  description: Replacement tag list.
+                  example:
+                    - treasury
+                    - hot
+                metadata:
+                  type: object
+                  description: Free-form metadata object (serialized size max 4 KB).
+                  additionalProperties: true
+                  example:
+                    owner: alice@example.com
+      responses:
+        '200':
+          description: Wallet metadata updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletMetadata'
+        '400':
+          description: Invalid payload or size limit exceeded
+        '401':
+          description: Missing or invalid API key
+        '403':
+          description: >
+            Insufficient permissions, or CSRF token missing/invalid or
+            Origin/Referer not allowed for a cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
+        '404':
+          description: Wallet not found
   /wallet/create:
+=======
     post:
       summary: Create Seedless Wallet
       description: Provisions a new sponsored Stellar account with multi-signature key configuration.
@@ -325,8 +650,16 @@ paths:
           description: Missing or invalid API key
     post:
       summary: Create or Update Wallet Policy
-      description: Configures spend limit, velocity, or allowlist policy rules for a specific wallet.
+      description: >
+        Configures spend limit, velocity, or allowlist policy rules for a
+        specific wallet. When authenticated via a session cookie, the request
+        must include a valid `X-CSRF-Token` header and an allowed
+        `Origin`/`Referer`; otherwise the request is rejected with `403`.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -354,7 +687,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Policy'
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
   /policy/{walletId}:
+=======
+>>
     get:
       summary: Get Wallet Policy
       description: Retrieves active policy rules for a given wallet address.
@@ -374,7 +717,411 @@ paths:
                 $ref: '#/components/schemas/Policy'
         '404':
           description: No policy found for wallet
+  /policy/{walletId}/evaluate:
+    post:
+      summary: Evaluate Transaction Against Policy (Dry Run)
+      description: >
+        Evaluates a base64-encoded transaction envelope XDR against the stored
+        policy for the wallet and returns the decision plus structured
+        per-rule decisions. This is a dry run: it does not co-sign the
+        transaction and does not record velocity or any other state. When
+        `version` is supplied, the evaluation runs against that immutable
+        policy version snapshot instead of the current policy; the response
+        echoes the `policyVersion` used so callers can reproduce the decision.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
+        - name: walletId
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Stellar public key address of the wallet.
+      requestBody:
+=======
+>>
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                xdr:
+                  type: string
+                  description: Base64 encoded Stellar transaction envelope XDR to evaluate.
+                  example: AAAAAG...
+                version:
+                  type: integer
+                  minimum: 1
+                  description: >
+                    Optional policy version to evaluate against. When omitted the
+                    current policy is used. Unknown versions are rejected with 404.
+                  example: 2
+              required:
+                - xdr
+      responses:
+        '200':
+          description: Evaluation result (no state mutation)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleEvaluationResult'
+        '400':
+          description: Invalid request or malformed XDR
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
+        '404':
+          description: No policy (or requested policy version) found for wallet
+  /policy/{walletId}/preview:
+    post:
+      summary: Preview Policy Change and Impact Summary
+      description: >
+        Previews the effect of replacing a wallet's policy with a candidate rule
+        set without persisting anything. Returns the candidate policy diff
+        (added, removed and changed rules) together with an impact summary
+        describing how the change affects recent transaction activity. This is a
+        dry run: no policy version is created and no state is mutated.
+      parameters:
+        - name: walletId
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Stellar public key address of the wallet.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rules:
+                  type: array
+                  description: Candidate rule set to preview against the current policy.
+                  items:
+                    oneOf:
+                      - $ref: '#/components/schemas/SpendLimitRule'
+                      - $ref: '#/components/schemas/VelocityRule'
+                      - $ref: '#/components/schemas/AllowlistRule'
+                      - $ref: '#/components/schemas/MaxOperationsRule'
+                      - $ref: '#/components/schemas/ContractAllowlistRule'
+                      - $ref: '#/components/schemas/MemoRequirementRule'
+                overrides:
+                  type: array
+                  description: Optional explicit rule overrides for the candidate policy.
+                  items:
+                    type: object
+                parentId:
+                  type: string
+                  nullable: true
+                  description: Optional parent policy ID for the candidate policy.
+                activationAt:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: Optional activation timestamp for the candidate policy.
+                expiresAt:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: Optional expiry timestamp for the candidate policy.
+                lookbackDays:
+                  type: integer
+                  minimum: 1
+                  maximum: 90
+                  default: 30
+                  description: Number of days of recent activity used to compute the impact summary.
+              required:
+                - rules
+      responses:
+        '200':
+          description: Policy change preview and impact summary (no state mutation)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyChangePreview'
+        '400':
+          description: Invalid candidate policy or malformed request
+        '404':
+          description: No policy found for wallet
+=======
+  /policy/{id}/versions:
+=======
+>>
+    get:
+      summary: List Policy Versions
+      description: >
+        Returns the immutable version history for a policy, newest first,
+        including author and timestamp for each version. Versions are immutable
+        evaluation snapshots: once written they are never modified or deleted.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Policy ID.
+      responses:
+        '200':
+          description: Policy version history
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  versions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PolicyVersion'
+                  count:
+                    type: integer
+                    example: 3
+                required:
+                  - versions
+                  - count
+        '404':
+          description: Policy not found
+  /policy/{id}/versions/{version}:
+    get:
+      summary: Get Policy Version Snapshot
+      description: >
+        Returns a single immutable policy version snapshot, including the rules,
+        author and creation timestamp recorded when the version was written.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Policy ID.
+        - name: version
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+          description: Version number to retrieve.
+          example: 2
+      responses:
+        '200':
+          description: Policy version snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyVersion'
+        '400':
+          description: Invalid version number
+        '404':
+          description: Policy or version not found
+  /policy/{id}/rollback:
+    post:
+      summary: Roll Back Policy
+      description: >
+        Restores a policy to a previously approved immutable version. The target
+        version must exist and must have been approved; the rollback itself is
+        recorded as a new version (with `author` and `createdAt`) so history is
+        never rewritten. Rolling back to the current version is rejected.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Policy ID.
+      requestBody:
+=======
+>>
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version:
+                  type: integer
+                  minimum: 1
+                  description: Version number to restore. Must reference an existing approved version.
+                  example: 2
+              required:
+                - version
+      responses:
+        '200':
+          description: Policy rolled back successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        '400':
+          description: >
+            Invalid rollback request (e.g. non-integer version, version equal to
+            the current version, or target version was never approved).
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
+        '404':
+          description: Policy or version not found
+  /policy/templates:
+=======
+>>
+    get:
+      summary: List Policy Templates
+      description: Returns the built-in named policy templates (conservative, payroll, dapp-session) validated against the rule schemas.
+      responses:
+        '200':
+          description: List of policy templates
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  templates:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name:
+                          type: string
+                          example: conservative
+                        description:
+                          type: string
+                        rules:
+                          type: array
+                          items:
+                            type: object
+                      required:
+                        - name
+                        - rules
+                required:
+                  - templates
+  /policy/templates/{name}/apply:
+    post:
+      summary: Apply Policy Template
+      description: Applies a named policy template to a wallet, creating a new policy version.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [conservative, payroll, dapp-session]
+          description: Template name.
+      requestBody:
+=======
+>>
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                walletId:
+                  type: string
+                  description: Stellar public key address of the wallet.
+                  example: GAD7654...
+              required:
+                - walletId
+      responses:
+        '200':
+          description: Template applied successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        '400':
+          description: Invalid template or request
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
+        '404':
+          description: Template not found
+  /policy/{walletId}/export:
+=======
+>>
+    get:
+      summary: Export Wallet Policy
+      description: >
+        Exports the wallet policy as a validated JSON document suitable for
+        import elsewhere. The document carries a `schemaVersion` so importers can
+        reject incompatible formats, and every rule is validated against the rule
+        schemas before the export is returned.
+      parameters:
+        - name: walletId
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Stellar public key address of the wallet.
+      responses:
+        '200':
+          description: Exported policy document
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyExportDocument'
+        '404':
+          description: No policy found for wallet
+  /policy/import:
+    post:
+      summary: Import Wallet Policy
+      description: >
+        Imports a JSON policy document, validating `schemaVersion` and all rules
+        against the rule schemas before storing a new policy version. Unknown
+        rule types, missing required fields, and unsupported schema versions are
+        rejected with 400 and a structured list of validation errors. When
+        authenticated via a session cookie, the request must include a valid
+        `X-CSRF-Token` header and an allowed `Origin`/`Referer`; otherwise the
+        request is rejected with `403`.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
+      requestBody:
+=======
+>>
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyImportRequest'
+      responses:
+        '200':
+          description: Policy imported successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        '400':
+          description: Invalid policy document (schema validation failure)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyValidationError'
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
   /webhooks:
+=======
+>>
     get:
       summary: List Webhooks
       description: Returns all registered webhook configurations (secrets omitted).
@@ -389,8 +1136,16 @@ paths:
                   $ref: '#/components/schemas/WebhookConfig'
     post:
       summary: Register Webhook
-      description: Registers a new webhook endpoint to receive Lumen event notifications.
+      description: >
+        Registers a new webhook endpoint to receive Lumen event notifications.
+        When authenticated via a session cookie, the request must include a
+        valid `X-CSRF-Token` header and an allowed `Origin`/`Referer`; otherwise
+        the request is rejected with `403`.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -405,11 +1160,22 @@ paths:
                 $ref: '#/components/schemas/WebhookConfig'
         '400':
           description: Invalid webhook configuration
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
   /webhooks/{id}:
+=======
+>>
     delete:
       summary: Delete Webhook
       description: Unregisters a webhook by its ID.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -419,8 +1185,18 @@ paths:
       responses:
         '204':
           description: Webhook deleted
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Webhook not found
+=======
+>>
     patch:
       summary: Update Webhook
       description: >
@@ -428,6 +1204,7 @@ paths:
         event list. At least one field must be provided. The webhook ID and secret
         cannot be changed.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -435,6 +1212,8 @@ paths:
             type: string
           description: Webhook ID.
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -468,8 +1247,211 @@ paths:
                 $ref: '#/components/schemas/WebhookConfig'
         '400':
           description: Invalid patch payload
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Webhook not found
+  /webhooks/dlq:
+=======
+>>
+    get:
+      summary: List Dead-Letter Deliveries
+      description: >
+        Returns failed webhook deliveries currently held in the dead-letter queue.
+        Requires admin RBAC.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Dead-letter queue entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DeadLetterEntry'
+                  total:
+                    type: integer
+                    example: 3
+                required:
+                  - entries
+                  - total
+        '401':
+          description: Missing or invalid API key
+        '403':
+          description: Insufficient permissions
+  /webhooks/dlq/{id}/replay:
+    post:
+      summary: Replay Dead-Letter Delivery
+      description: >
+        Re-dispatches a dead-lettered webhook delivery. The payload is re-signed
+        with the webhook's current secret and an audit entry is recorded. Requires
+        admin RBAC.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Dead-letter entry ID.
+      responses:
+=======
+>>
+        '200':
+          description: Replay attempted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  statusCode:
+                    type: integer
+                    nullable: true
+                    example: 200
+                  attempts:
+                    type: integer
+                    example: 1
+                required:
+                  - success
+                  - attempts
+        '401':
+          description: Missing or invalid API key
+        '403':
+          description: >
+            Insufficient permissions, or CSRF token missing/invalid or
+            Origin/Referer not allowed for a cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
+        '404':
+          description: Dead-letter entry not found
+  /sponsor/funding/forecast:
+=======
+>>
+    get:
+      summary: Get Sponsor Funding Forecast
+      description: >
+        Projects the sponsor account's funding needs over a forward horizon
+        based on recent transaction activity (fee-bump sponsorship and reserve
+        requirements). Amounts are decimal strings in XLM. Requires admin
+        authentication; unauthenticated callers receive 401 and callers without
+        admin permissions receive 403.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: horizonDays
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 90
+            default: 7
+          description: Number of days to forecast forward.
+        - name: lookbackDays
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 90
+            default: 30
+          description: Number of days of recent activity used as the forecast basis.
+      responses:
+        '200':
+          description: Sponsor funding forecast
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SponsorFundingForecast'
+        '400':
+          description: Invalid query parameter (e.g. out-of-range horizonDays or lookbackDays)
+        '401':
+          description: Missing or invalid admin credentials
+        '403':
+          description: Authenticated but not authorized for sponsor forecasts
+  /sponsor/reserves/exposure:
+    get:
+      summary: Get Sponsor Reserve Exposure Report
+      description: >
+        Returns the sponsor account's reserve exposure aggregated per wallet.
+        Each entry reports the total XLM reserved (fee-bump sponsorship plus
+        reserve requirements) attributed to a wallet, along with the number of
+        sponsored transactions and the most recent sponsorship timestamp.
+        Requires admin authentication; unauthenticated callers receive 401 and
+        callers without admin permissions receive 403.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+          description: Maximum number of wallet exposure entries to return.
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+          description: Number of wallet exposure entries to skip for pagination.
+        - name: wallet
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Restrict the report to a single wallet address.
+          example: GAD7654...
+      responses:
+        '200':
+          description: Sponsor reserve exposure report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SponsorReserveExposureReport'
+        '400':
+          description: Invalid query parameter (e.g. malformed wallet address or out-of-range pagination)
+        '401':
+          description: Missing or invalid admin credentials
+        '403':
+          description: Authenticated but not authorized for sponsor reserve reports
   /webhooks/{id}/test:
     post:
       summary: Send Test Webhook
@@ -478,6 +1460,7 @@ paths:
         Useful for verifying endpoint reachability and HMAC signature validation
         logic without triggering real on-chain activity.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -487,6 +1470,8 @@ paths:
       responses:
         '200':
           description: Test delivery attempted
+=======
+>>
           content:
             application/json:
               schema:
@@ -514,15 +1499,185 @@ paths:
                     type: integer
                     description: Round-trip time in milliseconds.
                     example: 142
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Webhook not found
 components:
+  parameters:
+    CsrfTokenHeader:
+      name: X-CSRF-Token
+      in: header
+      required: false
+      description: >
+        CSRF token bound to the caller's session. Required for state-changing
+        requests (POST, PUT, PATCH, DELETE) that authenticate via a session
+        cookie; ignored for API-key/bearer-authenticated requests. A missing,
+        malformed, or mismatched token results in `403` with error
+        `csrf_token_invalid`.
+      schema:
+        type: string
+      example: 8f3c1a2b4d5e6f70
   securitySchemes:
     ApiKeyAuth:
       type: apiKey
       in: header
       name: x-api-key
   schemas:
+    CsrfFailure:
+      type: object
+      description: >
+        Returned when a cookie-authenticated state-changing request fails CSRF
+        or Origin/Referer validation.
+      properties:
+        error:
+          type: string
+          enum: [csrf_token_invalid, origin_not_allowed]
+          description: >
+            `csrf_token_invalid` when the `X-CSRF-Token` header is missing,
+            malformed, or does not match the session; `origin_not_allowed` when
+            the `Origin` (or fallback `Referer`) header is not in the configured
+            allowlist.
+          example: csrf_token_invalid
+        reason:
+          type: string
+          description: Human-readable explanation of the rejection.
+          example: Missing or invalid CSRF token
+      required:
+        - error
+        - reason
+=======
+>>
+    SimulationSummary:
+      type: object
+      description: Summary of a Soroban simulateTransaction result, recorded in the audit log.
+      properties:
+        success:
+          type: boolean
+          example: false
+        error:
+          type: string
+          nullable: true
+          description: Simulation error message, if any.
+        resourceFee:
+          type: string
+          description: Total resource fee in stroops.
+          example: "500000"
+        minResourceFee:
+          type: string
+          description: Minimum resource fee reported by the simulation.
+          example: "480000"
+        instructions:
+          type: integer
+          description: CPU instructions consumed.
+          example: 1250000
+        readBytes:
+          type: integer
+          description: Ledger entry bytes read.
+          example: 4096
+        writeBytes:
+          type: integer
+          description: Ledger entry bytes written.
+          example: 1024
+        footprint:
+          type: object
+          description: Ledger footprint (read-only and read-write keys) from the simulation.
+      required:
+        - success
+        - resourceFee
+    AuditManifest:
+      type: object
+      description: Manifest accompanying an audit export, verifiable offline against the Merkle root.
+      properties:
+        merkleRoot:
+          type: string
+          description: Merkle root over the exported audit entries.
+          example: 9f2c...
+        entryCount:
+          type: integer
+          example: 1024
+        from:
+          type: string
+          format: date-time
+          nullable: true
+        to:
+          type: string
+          format: date-time
+          nullable: true
+        wallet:
+          type: string
+          nullable: true
+        generatedAt:
+          type: string
+          format: date-time
+      required:
+        - merkleRoot
+        - entryCount
+        - generatedAt
+    SponsorReserveExposureReport:
+      type: object
+      description: >
+        Aggregated sponsor reserve exposure per wallet. Amounts are reported as
+        decimal strings in XLM to avoid floating-point precision loss.
+      properties:
+        sponsorAddress:
+          type: string
+          description: Stellar public key address of the sponsor account.
+          example: GAD7654...
+        generatedAt:
+          type: string
+          format: date-time
+          description: Timestamp at which the report was generated.
+          example: "2024-05-01T12:34:56.000Z"
+        totalExposureXlm:
+          type: string
+          description: Total reserve exposure across all returned wallets, in XLM.
+          example: "1250.0000000"
+        entries:
+          type: array
+          description: Per-wallet exposure entries, ordered by exposure descending.
+          items:
+            type: object
+            properties:
+              walletAddress:
+                type: string
+                description: Stellar public key address of the wallet.
+                example: GCB2...
+              exposureXlm:
+                type: string
+                description: Total reserve exposure attributed to this wallet, in XLM.
+                example: "250.0000000"
+              sponsoredTransactions:
+                type: integer
+                description: Number of transactions sponsored for this wallet.
+                example: 12
+              lastSponsoredAt:
+                type: string
+                format: date-time
+                nullable: true
+                description: Timestamp of the most recent sponsorship, or null if none.
+                example: "2024-05-01T12:34:56.000Z"
+            required:
+              - walletAddress
+              - exposureXlm
+              - sponsoredTransactions
+              - lastSponsoredAt
+        total:
+          type: integer
+          description: Total number of wallets with reserve exposure (before pagination).
+          example: 10
+      required:
+        - sponsorAddress
+        - generatedAt
+        - totalExposureXlm
+        - entries
+        - total
     WalletAnalytics:
       type: object
       properties:
@@ -591,6 +1746,12 @@ components:
         - windowMinutes
     AllowlistRule:
       type: object
+      description: >
+        Restricts destinations and/or assets. Asset-code restrictions
+        (`allowedAssets`/`deniedAssets`) may be combined with asset issuer
+        allowlists/denylists (`allowedIssuers`/`deniedIssuers`). When both an
+        asset code and an issuer list are configured, an asset must satisfy
+        both. Denylists take precedence over allowlists.
       properties:
         type:
           type: string
@@ -600,17 +1761,89 @@ components:
           items:
             type: string
           example: ["GCB2..."]
+        allowedAssets:
+          type: array
+          description: Asset codes permitted by this rule. Omit to allow any asset code.
+          items:
+            type: string
+          example: ["USDC", "XLM"]
+        deniedAssets:
+          type: array
+          description: Asset codes explicitly rejected by this rule. Takes precedence over `allowedAssets`.
+          items:
+            type: string
+          example: ["SHIB"]
+        allowedIssuers:
+          type: array
+          description: >
+            Stellar account addresses of asset issuers permitted by this rule.
+            Omit to allow any issuer. Native XLM has no issuer and is unaffected
+            by issuer restrictions.
+          items:
+            type: string
+          example: ["GAD7654..."]
+        deniedIssuers:
+          type: array
+          description: >
+            Stellar account addresses of asset issuers explicitly rejected by
+            this rule. Takes precedence over `allowedIssuers`.
+          items:
+            type: string
+          example: ["GCB2..."]
       required:
         - type
-        - destinations
+    MemoRequirementRule:
+      type: object
+      description: >
+        Requires payment transactions to carry a destination memo. When
+        `required` is true, transactions without a memo (or with a memo that
+        fails the configured constraints) are denied with
+        `MEMO_REQUIRED_MISSING` or `MEMO_REQUIREMENT_NOT_MET`.
+      properties:
+        type:
+          type: string
+          enum: [memo_requirement]
+        required:
+          type: boolean
+          default: true
+          description: Whether a memo is mandatory. Defaults to true.
+          example: true
+        allowedTypes:
+          type: array
+          description: Permitted memo types. Omit to allow any memo type.
+          items:
+            type: string
+            enum: [text, id, hash, return]
+          example: ["text", "id"]
+        maxLength:
+          type: integer
+          minimum: 1
+          description: Maximum memo length in characters/bytes. Omit for no limit.
+          example: 28
+        pattern:
+          type: string
+          description: Optional regular expression the memo value must match.
+          example: "^INV-[0-9]+$"
+      required:
+        - type
+        - required
     MaxOperationsRule:
       type: object
+      description: >
+        Limits the number of operations a transaction may contain. Transactions
+        with more operations than `maxOperations` are denied with
+        `MAX_OPERATIONS_EXCEEDED`. Independently of any policy rule, the server
+        enforces a hard maximum operation count on every submitted transaction
+        (default 100, the Stellar protocol limit); transactions exceeding it are
+        rejected with 400 and `max_operations_exceeded` before policy evaluation.
       properties:
         type:
           type: string
           enum: [max_operations]
         maxOperations:
           type: integer
+          minimum: 1
+          maximum: 100
           example: 5
       required:
         - type
@@ -658,6 +1891,41 @@ components:
           type: array
           items:
             type: object
+        parentId:
+          type: string
+          nullable: true
+          description: >
+            Optional ID of the parent policy this policy inherits from. Rules
+            are resolved parent-first, with this policy's own rules and
+            `overrides` taking precedence.
+          example: 550e8400-e29b-41d4-a716-446655440000
+        overrides:
+          type: array
+          description: >
+            Explicit rule overrides applied on top of inherited rules. An
+            override replaces the inherited rule of the same `type`; entries
+            here always win over inherited rules.
+          items:
+            type: object
+        activationAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >
+            Timestamp at which the policy becomes active. Before this instant
+            the policy is inactive and transactions are denied with
+            `POLICY_NOT_ACTIVE`. Omit for immediate activation.
+          example: "2024-05-01T00:00:00.000Z"
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >
+            Timestamp at which the policy expires. At or after this instant the
+            policy is expired and transactions are denied with
+            `POLICY_EXPIRED`. Must be later than `activationAt` when both are
+            set. Omit for no expiry.
+          example: "2024-06-01T00:00:00.000Z"
         createdAt:
           type: string
           format: date-time
@@ -665,6 +1933,415 @@ components:
         - id
         - walletId
         - rules
+    PolicyVersion:
+      type: object
+      description: Immutable snapshot of a policy at a point in time.
+      properties:
+        id:
+          type: string
+          example: 550e8400-e29b-41d4-a716-446655440000
+        policyId:
+          type: string
+          example: 550e8400-e29b-41d4-a716-446655440000
+        version:
+          type: integer
+          example: 1
+        walletId:
+          type: string
+          example: GAD7654...
+        rules:
+          type: array
+          items:
+            type: object
+        parentId:
+          type: string
+          nullable: true
+          description: Optional ID of the parent policy this version inherits from.
+        overrides:
+          type: array
+          description: Explicit rule overrides applied on top of inherited rules.
+          items:
+            type: object
+        activationAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy becomes active.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy expires.
+        author:
+          type: string
+          description: Identifier of the actor that created this version.
+          example: admin
+        createdAt:
+          type: string
+          format: date-time
+      required:
+        - policyId
+        - version
+        - walletId
+        - rules
+        - createdAt
+    PolicyReasonCode:
+      type: string
+      description: >
+        Stable, machine-readable policy evaluation reason code for SDK
+        consumers. Codes are append-only: existing values are never renamed or
+        removed, and new codes may be added in future releases. Consumers should
+        treat unknown codes as a generic denial.
+      enum:
+        - POLICY_ALLOWED
+        - POLICY_NOT_FOUND
+        - SPEND_LIMIT_PER_TX_EXCEEDED
+        - SPEND_LIMIT_DAILY_EXCEEDED
+        - VELOCITY_LIMIT_EXCEEDED
+        - DESTINATION_NOT_ALLOWED
+        - ASSET_NOT_ALLOWED
+        - ASSET_ISSUER_NOT_ALLOWED
+        - MEMO_REQUIRED_MISSING
+        - MEMO_REQUIREMENT_NOT_MET
+        - POLICY_NOT_ACTIVE
+        - POLICY_EXPIRED
+        - MAX_OPERATIONS_EXCEEDED
+        - CONTRACT_NOT_ALLOWED
+        - CONTRACT_METHOD_NOT_ALLOWED
+        - SIMULATION_FAILED
+        - SIMULATION_RESOURCE_LIMIT_EXCEEDED
+        - INVALID_TRANSACTION
+        - EVALUATION_ERROR
+      example: SPEND_LIMIT_PER_TX_EXCEEDED
+      x-enum-descriptions:
+        POLICY_ALLOWED: Transaction satisfied all applicable policy rules.
+        POLICY_NOT_FOUND: No policy is configured for the wallet.
+        SPEND_LIMIT_PER_TX_EXCEEDED: A single transaction exceeded the per-transaction spend limit.
+        SPEND_LIMIT_DAILY_EXCEEDED: The daily spend limit was exceeded.
+        VELOCITY_LIMIT_EXCEEDED: The transaction velocity limit was exceeded within the configured window.
+        DESTINATION_NOT_ALLOWED: The destination address is not permitted by the allowlist rule.
+        ASSET_NOT_ALLOWED: The asset code is not permitted by the allowlist rule's asset restrictions.
+        ASSET_ISSUER_NOT_ALLOWED: The asset issuer is not permitted by the allowlist rule's issuer allowlist/denylist.
+        MEMO_REQUIRED_MISSING: The policy requires a destination memo but the transaction has none.
+        MEMO_REQUIREMENT_NOT_MET: The destination memo does not satisfy the configured type, length, or pattern constraints.
+        POLICY_NOT_ACTIVE: The policy's activation window has not started yet.
+        POLICY_EXPIRED: The policy's expiry window has passed.
+        MAX_OPERATIONS_EXCEEDED: The transaction contains more operations than permitted.
+        CONTRACT_NOT_ALLOWED: The Soroban contract is not in the contract allowlist.
+        CONTRACT_METHOD_NOT_ALLOWED: The Soroban contract method is not permitted.
+        SIMULATION_FAILED: Soroban simulation failed.
+        SIMULATION_RESOURCE_LIMIT_EXCEEDED: Soroban simulation exceeded the configured resource policy.
+        INVALID_TRANSACTION: The transaction envelope could not be parsed or validated.
+        EVALUATION_ERROR: An unexpected error occurred during policy evaluation.
+    RuleEvaluationResult:
+      type: object
+      description: Outcome of a dry-run policy evaluation. No state is mutated.
+      properties:
+        allowed:
+          type: boolean
+          description: Whether the transaction would be approved by the policy.
+          example: true
+        reasonCode:
+          $ref: '#/components/schemas/PolicyReasonCode'
+        policyVersion:
+          type: integer
+          nullable: true
+          description: >
+            Version of the immutable policy snapshot used for this evaluation,
+            or null when the wallet has no versioned policy.
+          example: 2
+        matchedRules:
+          type: array
+          description: Rules that were evaluated and matched during the dry run.
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+                example: spend_limit
+              passed:
+                type: boolean
+                example: true
+              reasonCode:
+                $ref: '#/components/schemas/PolicyReasonCode'
+              reason:
+                type: string
+                nullable: true
+                example: null
+        violations:
+          type: array
+          description: Rules that would cause the transaction to be denied.
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+                example: velocity
+              reasonCode:
+                $ref: '#/components/schemas/PolicyReasonCode'
+              reason:
+                type: string
+                example: Velocity limit exceeded
+      required:
+        - allowed
+        - reasonCode
+        - matchedRules
+    PolicyChangePreview:
+      type: object
+      description: >
+        Result of previewing a candidate policy change. Nothing is persisted;
+        the response describes the diff against the current policy and the
+        projected impact on recent transaction activity.
+      properties:
+        walletId:
+          type: string
+          description: Stellar public key address of the wallet.
+          example: GAD7654...
+        currentVersion:
+          type: integer
+          nullable: true
+          description: Version number of the currently active policy, or null if none.
+          example: 2
+        diff:
+          type: object
+          description: Rule-level diff between the current and candidate policy.
+          properties:
+            added:
+              type: array
+              description: Rules present only in the candidate policy.
+              items:
+                type: object
+            removed:
+              type: array
+              description: Rules present only in the current policy.
+              items:
+                type: object
+            changed:
+              type: array
+              description: Rules present in both policies whose definition differs.
+              items:
+                type: object
+                properties:
+                  type:
+                    type: string
+                    example: spend_limit
+                  before:
+                    type: object
+                  after:
+                    type: object
+                required:
+                  - type
+                  - before
+                  - after
+          required:
+            - added
+            - removed
+            - changed
+        impact:
+          type: object
+          description: Projected impact of the candidate policy on recent activity.
+          properties:
+            lookbackDays:
+              type: integer
+              description: Number of days of recent activity analysed.
+              example: 30
+            evaluatedTransactions:
+              type: integer
+              description: Number of recent transactions re-evaluated against the candidate policy.
+              example: 120
+            newlyDenied:
+              type: integer
+              description: Transactions that would be denied under the candidate policy but are allowed today.
+              example: 4
+            newlyAllowed:
+              type: integer
+              description: Transactions that would be allowed under the candidate policy but are denied today.
+              example: 1
+            unchanged:
+              type: integer
+              description: Transactions whose decision is unaffected by the change.
+              example: 115
+          required:
+            - lookbackDays
+            - evaluatedTransactions
+            - newlyDenied
+            - newlyAllowed
+            - unchanged
+      required:
+        - walletId
+        - diff
+        - impact
+    PolicyExportDocument:
+      type: object
+      description: Portable, schema-validated representation of a wallet policy.
+      properties:
+        schemaVersion:
+          type: string
+          description: Version of the export document schema.
+          example: "1.0"
+        walletId:
+          type: string
+          description: Stellar public key address of the wallet the policy belongs to.
+          example: GAD7654...
+        rules:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/SpendLimitRule'
+              - $ref: '#/components/schemas/VelocityRule'
+              - $ref: '#/components/schemas/AllowlistRule'
+              - $ref: '#/components/schemas/MaxOperationsRule'
+              - $ref: '#/components/schemas/ContractAllowlistRule'
+              - $ref: '#/components/schemas/MemoRequirementRule'
+        parentId:
+          type: string
+          nullable: true
+          description: Optional ID of the parent policy this policy inherits from.
+        overrides:
+          type: array
+          description: Explicit rule overrides applied on top of inherited rules.
+          items:
+            type: object
+        activationAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy becomes active.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy expires.
+        exportedAt:
+          type: string
+          format: date-time
+          description: Timestamp at which the document was exported.
+          example: "2024-05-01T12:34:56.000Z"
+      required:
+        - schemaVersion
+        - walletId
+        - rules
+    PolicyImportRequest:
+      type: object
+      description: Policy document submitted for import. Validated against the rule schemas.
+      properties:
+        schemaVersion:
+          type: string
+          description: Version of the export document schema. Unsupported versions are rejected.
+          example: "1.0"
+        walletId:
+          type: string
+          description: Stellar public key address of the wallet.
+          example: GAD7654...
+        rules:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/SpendLimitRule'
+              - $ref: '#/components/schemas/VelocityRule'
+              - $ref: '#/components/schemas/AllowlistRule'
+              - $ref: '#/components/schemas/MaxOperationsRule'
+              - $ref: '#/components/schemas/ContractAllowlistRule'
+              - $ref: '#/components/schemas/MemoRequirementRule'
+        parentId:
+          type: string
+          nullable: true
+          description: Optional ID of the parent policy this policy inherits from.
+        overrides:
+          type: array
+          description: Explicit rule overrides applied on top of inherited rules.
+          items:
+            type: object
+        activationAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy becomes active.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy expires.
+      required:
+        - walletId
+        - rules
+    PolicyValidationError:
+      type: object
+      description: Structured schema validation failure returned when a policy document cannot be imported.
+      properties:
+        error:
+          type: string
+          example: policy_validation_failed
+        message:
+          type: string
+          example: Policy document failed schema validation
+        issues:
+          type: array
+          items:
+            type: object
+            properties:
+              path:
+                type: string
+                description: JSON path of the offending field.
+                example: rules[0].maxPerTx
+              message:
+                type: string
+                example: must be a decimal string
+            required:
+              - path
+              - message
+      required:
+        - error
+        - message
+        - issues
+    SponsorFundingForecast:
+      type: object
+      description: >
+        Forward-looking sponsor funding forecast derived from recent transaction
+        activity. Amounts are decimal strings in XLM.
+      properties:
+        sponsorAddress:
+          type: string
+          description: Stellar public key address of the sponsor account.
+          example: GAD7654...
+        generatedAt:
+          type: string
+          format: date-time
+          description: Timestamp at which the forecast was generated.
+          example: "2024-05-01T12:34:56.000Z"
+        horizonDays:
+          type: integer
+          description: Number of days covered by the forecast.
+          example: 7
+        lookbackDays:
+          type: integer
+          description: Number of days of recent activity used as the basis.
+          example: 30
+        averageDailySpendXlm:
+          type: string
+          description: Average daily sponsor spend observed over the lookback window, in XLM.
+          example: "12.5000000"
+        projectedSpendXlm:
+          type: string
+          description: Projected sponsor spend over the forecast horizon, in XLM.
+          example: "87.5000000"
+        recommendedTopUpXlm:
+          type: string
+          description: Suggested top-up amount to cover the projected spend, in XLM.
+          example: "100.0000000"
+        sampleTransactions:
+          type: integer
+          description: Number of recent transactions used to compute the forecast.
+          example: 240
+      required:
+        - sponsorAddress
+        - generatedAt
+        - horizonDays
+        - lookbackDays
+        - averageDailySpendXlm
+        - projectedSpendXlm
+        - recommendedTopUpXlm
+        - sampleTransactions
     WebhookConfig:
       type: object
       description: Registered webhook configuration (secret is never returned).
@@ -725,3 +2402,60 @@ components:
       description: "API key passed in the Authorization: Bearer <api-key> header"
 security:
   - bearerAuth: []
+x-idempotency:
+  description: >
+    Requests may include an `Idempotency-Key` header. Keys are stored for
+    `IDEMPOTENCY_TTL_SECONDS` (default 86400) in the backend selected by
+    `IDEMPOTENCY_STORE` (`memory` or `redis`). Replaying a key with the same
+    request returns the original response; replaying a key with a different
+    request body returns `409 Conflict`. Expired keys are treated as new.
+  header: Idempotency-Key
+  config:
+    IDEMPOTENCY_TTL_SECONDS:
+      type: integer
+      default: 86400
+      description: Time-to-live for stored idempotency keys, in seconds.
+    IDEMPOTENCY_STORE:
+      type: string
+      enum: [memory, redis]
+      default: memory
+      description: Storage backend for idempotency keys.
+  conflict:
+    status: 409
+    description: >
+      An idempotency key was reused with a different request payload, or the
+      original request is still in flight.
+>>
+x-transaction-limits:
+  description: >
+    Hard limits enforced on every submitted transaction envelope before policy
+    evaluation, simulation, or signing. Violations are rejected with 400 and a
+    structured `{ error, reason }` body.
+  maxOperations:
+    description: >
+      Maximum number of operations permitted in a submitted transaction
+      (including the inner transaction of a fee-bump envelope). Defaults to 100,
+      the Stellar protocol limit. Exceeding it returns `max_operations_exceeded`.
+    config:
+      MAX_OPERATIONS_PER_TRANSACTION:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 100
+        description: Maximum operations allowed per submitted transaction.
+  feeBumpInvariants:
+    description: >
+      Inner and outer fee-bump invariants validated before wrapping or
+      submitting. Violations return `invalid_fee_bump`.
+    rules:
+      - The inner envelope must be a regular transaction envelope, not a fee-bump.
+      - The inner transaction must contain at least one operation.
+      - The inner transaction must not exceed the maximum operation count.
+      - The outer fee-bump fee must be greater than or equal to the inner transaction fee.
+  approvalBinding:
+    description: >
+      Cosign approvals are bound to the exact transaction hash and network
+      passphrase. The `/cosign` response returns `transactionHash` and
+      `networkPassphrase`; consumers must verify both before broadcasting.
+      A request whose `networkPassphrase` does not match the server's
+      configured network is rejected with 400 and `network_mismatch`.
