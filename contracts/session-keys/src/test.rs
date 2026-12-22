@@ -148,3 +148,112 @@ fn valid_call_does_not_emit_failure_event() {
     let (_, topics) = last_event(&env);
     assert_eq!(topics.action, Symbol::new(&env, "register"));
 }
+
+fn register(env: &Env, client: &SessionKeysContractClient, owner: &Address) -> (Address, Address, Symbol) {
+    let session_key = Address::generate(env);
+    let target = Address::generate(env);
+    let (contracts, methods) = allowed(env, &target);
+    client.initialize(&3_600u64);
+    client.register_session_key(owner, &session_key, &2_000u64, &contracts, &methods, &1_000i128);
+    (session_key, target, Symbol::new(env, "transfer"))
+}
+
+#[test]
+fn version_is_reported() {
+    let (_env, client, _owner, _id) = setup();
+    assert_eq!(client.version(), CONTRACT_VERSION);
+}
+
+/// Regression: validate_session_call previously always returned false.
+#[test]
+fn regression_valid_call_returns_true() {
+    let (env, client, owner, _id) = setup();
+    let (key, target, method) = register(&env, &client, &owner);
+    assert!(client.validate_session_call(&key, &target, &method, &1i128));
+}
+
+#[test]
+fn disallowed_method_and_contract_rejected() {
+    let (env, client, owner, _id) = setup();
+    let (key, target, method) = register(&env, &client, &owner);
+    let other = Address::generate(&env);
+    assert!(!client.validate_session_call(&key, &target, &Symbol::new(&env, "burn"), &1i128));
+    assert!(!client.validate_session_call(&key, &other, &method, &1i128));
+}
+
+#[test]
+fn unknown_session_key_rejected() {
+    let (env, client, owner, _id) = setup();
+    let (_key, target, method) = register(&env, &client, &owner);
+    assert!(!client.validate_session_call(&Address::generate(&env), &target, &method, &1i128));
+}
+
+#[test]
+fn expiry_follows_ledger_time() {
+    let (env, client, owner, _id) = setup();
+    let (key, target, method) = register(&env, &client, &owner);
+    env.ledger().set_timestamp(2_000); // exactly valid_until: still valid
+    assert!(client.validate_session_call(&key, &target, &method, &1i128));
+    env.ledger().set_timestamp(2_001);
+    assert!(!client.validate_session_call(&key, &target, &method, &1i128));
+}
+
+#[test]
+fn spend_cap_enforced_cumulatively() {
+    let (env, client, owner, _id) = setup();
+    let (key, target, method) = register(&env, &client, &owner);
+    assert!(client.validate_session_call(&key, &target, &method, &600i128));
+    assert!(client.validate_session_call(&key, &target, &method, &400i128)); // exactly the cap
+    assert!(!client.validate_session_call(&key, &target, &method, &1i128));
+}
+
+#[test]
+fn over_cap_call_does_not_consume_quota() {
+    let (env, client, owner, _id) = setup();
+    let (key, target, method) = register(&env, &client, &owner);
+    assert!(!client.validate_session_call(&key, &target, &method, &1_001i128));
+    assert!(client.validate_session_call(&key, &target, &method, &1_000i128));
+}
+
+#[test]
+fn revoked_key_is_rejected() {
+    let (env, client, owner, _id) = setup();
+    let (key, target, method) = register(&env, &client, &owner);
+    client.revoke_session_key(&owner, &key);
+    assert!(!client.validate_session_call(&key, &target, &method, &1i128));
+}
+
+#[test]
+#[should_panic]
+fn revoke_unknown_key_panics() {
+    let (env, client, owner, _id) = setup();
+    client.revoke_session_key(&owner, &Address::generate(&env));
+}
+
+#[test]
+#[should_panic]
+fn duplicate_registration_panics() {
+    let (env, client, owner, _id) = setup();
+    let (key, target, _method) = register(&env, &client, &owner);
+    let (contracts, methods) = allowed(&env, &target);
+    client.register_session_key(&owner, &key, &2_000u64, &contracts, &methods, &1i128);
+}
+
+#[test]
+#[should_panic]
+fn double_initialize_panics() {
+    let (_env, client, _owner, _id) = setup();
+    client.initialize(&1u64);
+    client.initialize(&1u64);
+}
+
+#[test]
+#[should_panic]
+fn register_without_owner_auth_fails() {
+    let (env, client, owner, _id) = setup();
+    let target = Address::generate(&env);
+    let (contracts, methods) = allowed(&env, &target);
+    client.initialize(&3_600u64);
+    env.mock_auths(&[]);
+    client.register_session_key(&owner, &Address::generate(&env), &2_000u64, &contracts, &methods, &1i128);
+}

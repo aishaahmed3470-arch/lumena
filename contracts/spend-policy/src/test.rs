@@ -176,3 +176,124 @@ fn spend_cost_is_constant_regardless_of_prior_spends() {
     // the number of prior spends.
     assert_eq!(first_cost, later_cost);
 }
+
+/// Base timestamp well past the first 24 buckets (bucket 100).
+const T0: u64 = 360_000;
+const HOUR: u64 = 3_600;
+
+fn funded(limit: i128) -> (Env, SpendPolicyContractClient<'static>, Address, Address) {
+    let (env, client, _master) = setup();
+    env.ledger().set_timestamp(T0);
+    let asset = Address::generate(&env);
+    let account = Address::generate(&env);
+    client.set_limit(&asset, &account, &limit);
+    (env, client, asset, account)
+}
+
+#[test]
+fn initialize_twice_fails() {
+    let (env, client, _master) = setup();
+    assert_eq!(
+        client.try_initialize(&Address::generate(&env)),
+        Err(Ok(Error::AlreadyInitialized))
+    );
+}
+
+#[test]
+fn spend_exactly_at_limit_succeeds() {
+    let (_env, client, asset, account) = funded(100);
+    assert_eq!(client.spend(&asset, &account, &100i128), 0);
+    assert_eq!(client.remaining(&asset, &account), 0);
+}
+
+#[test]
+fn spend_at_limit_plus_one_is_rejected() {
+    let (_env, client, asset, account) = funded(100);
+    assert_eq!(
+        client.try_spend(&asset, &account, &101i128),
+        Err(Ok(Error::ExceedsAllowance))
+    );
+    client.spend(&asset, &account, &60i128);
+    assert_eq!(
+        client.try_spend(&asset, &account, &41i128),
+        Err(Ok(Error::ExceedsAllowance))
+    );
+    assert_eq!(client.spend(&asset, &account, &40i128), 0);
+}
+
+#[test]
+fn invalid_amounts_are_rejected() {
+    let (_env, client, asset, account) = funded(100);
+    assert_eq!(client.try_spend(&asset, &account, &0i128), Err(Ok(Error::InvalidAmount)));
+    assert_eq!(client.try_set_limit(&asset, &account, &-1i128), Err(Ok(Error::InvalidAmount)));
+    assert_eq!(
+        client.try_schedule_limit(&asset, &account, &-1i128),
+        Err(Ok(Error::InvalidAmount))
+    );
+}
+
+#[test]
+fn timelock_enforced_at_boundary() {
+    let (env, client, asset, account) = funded(100);
+    client.schedule_limit(&asset, &account, &500i128);
+    assert_eq!(
+        client.get_pending_limit(&asset, &account),
+        Some(PendingLimit { limit: 500, effective_time: T0 + 24 * HOUR })
+    );
+
+    env.ledger().set_timestamp(T0 + 24 * HOUR - 1);
+    assert_eq!(
+        client.try_apply_pending_limit(&asset, &account),
+        Err(Ok(Error::TimelockNotExpired))
+    );
+    assert_eq!(client.get_limit(&asset, &account), 100);
+
+    env.ledger().set_timestamp(T0 + 24 * HOUR);
+    assert_eq!(client.apply_pending_limit(&asset, &account), 500);
+    assert_eq!(client.get_limit(&asset, &account), 500);
+    assert_eq!(client.get_pending_limit(&asset, &account), None);
+}
+
+#[test]
+fn apply_without_pending_fails() {
+    let (_env, client, asset, account) = funded(100);
+    assert_eq!(
+        client.try_apply_pending_limit(&asset, &account),
+        Err(Ok(Error::NoPendingLimit))
+    );
+}
+
+#[test]
+fn period_reset_boundary() {
+    let (env, client, asset, account) = funded(100);
+    client.spend(&asset, &account, &100i128);
+
+    // Still inside the window one bucket before expiry.
+    env.ledger().set_timestamp(T0 + 22 * HOUR);
+    assert_eq!(client.remaining(&asset, &account), 0);
+    assert_eq!(
+        client.try_spend(&asset, &account, &1i128),
+        Err(Ok(Error::ExceedsAllowance))
+    );
+
+    // Bucket rolls out of the window: full allowance restored.
+    env.ledger().set_timestamp(T0 + 23 * HOUR);
+    assert_eq!(client.consumed(&asset, &account), 0);
+    assert_eq!(client.spend(&asset, &account, &100i128), 0);
+}
+
+#[test]
+#[should_panic]
+fn set_limit_without_master_auth_fails() {
+    let (env, client, asset, account) = funded(100);
+    env.mock_auths(&[]);
+    client.set_limit(&asset, &account, &50i128);
+}
+
+#[test]
+#[should_panic]
+fn spend_without_account_auth_fails() {
+    let (env, client, asset, account) = funded(100);
+    env.mock_auths(&[]);
+    client.spend(&asset, &account, &1i128);
+}
