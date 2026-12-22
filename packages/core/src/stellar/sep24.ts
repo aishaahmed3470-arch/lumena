@@ -14,7 +14,7 @@
  * Reference: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0024.md
  */
 
-import { retry, sleep, throwIfAborted } from '../../utils/retry';
+import { retry, sleep, throwIfAborted } from '../utils/retry.js';
 
 // ---------------------------------------------------------------------------
 // Types

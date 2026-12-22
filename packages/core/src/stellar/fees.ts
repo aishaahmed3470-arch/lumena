@@ -383,7 +383,6 @@ export class FeeEstimator {
 // Fee-bump bid estimation from recent ledger fee statistics
 // ---------------------------------------------------------------------------
 
-const VALID_PERCENTILE_KEYS: ReadonlyArray<keyof FeePercentiles> = PERCENTILE_ORDER;
 
 /**
  * Estimates a bounded fee-bump bid from a Horizon fee statistics snapshot.
@@ -413,7 +412,7 @@ export function estimateFeeBumpBid(
   }
 
   const percentile = options.percentile ?? 'p90';
-  if (!VALID_PERCENTILE_KEYS.includes(percentile)) {
+  if (!PERCENTILE_ORDER.includes(percentile)) {
     throw new RangeError(`Invalid percentile key: ${String(percentile)}`);
   }
 

@@ -8,7 +8,7 @@
  * @see https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0038.md
  */
 
-import { withRetry, type RetryOptions } from '../../utils/retry.js';
+import { withRetry, type RetryOptions } from '../utils/retry.js';
 
 /**
  * A price entry returned by the SEP-0038 `/prices` endpoint.
